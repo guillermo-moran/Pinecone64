@@ -1,0 +1,68 @@
+name: Pinecone64
+options:
+  bundleIdPrefix: me.gmoran.pinecone64
+  deploymentTarget:
+    iOS: '17.0'
+    macOS: '13.0'
+  createIntermediateGroups: true
+  groupSortPosition: top
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    GENERATE_INFOPLIST_FILE: YES
+    MARKETING_VERSION: '1.0.0'
+    CURRENT_PROJECT_VERSION: '1'
+    IPHONEOS_DEPLOYMENT_TARGET: '17.0'
+    MACOSX_DEPLOYMENT_TARGET: '13.0'
+    SUPPORTED_PLATFORMS: 'macosx iphoneos iphonesimulator'
+    SDKROOT: auto
+    SUPPORTS_MACCATALYST: NO
+    TARGETED_DEVICE_FAMILY: '1,2'
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    GCC_C_LANGUAGE_STANDARD: gnu11
+targets:
+  ARM64Interpreter:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources/ARM64Interpreter
+      - path: Sources/ARM64VizNative
+        includes:
+          - "*.c"
+      - path: Sources/ARM64VizNative
+        excludes:
+          - "*.c"
+        buildPhase: none
+    settings:
+      base:
+        SDKROOT: auto
+        PRODUCT_BUNDLE_IDENTIFIER: me.gmoran.pinecone64.ARM64Interpreter
+        DEFINES_MODULE: YES
+        BUILD_LIBRARY_FOR_DISTRIBUTION: YES
+        SKIP_INSTALL: NO
+        GCC_SYMBOLS_PRIVATE_EXTERN: YES
+        HEADER_SEARCH_PATHS: '$(inherited) "$(SRCROOT)/Sources/ARM64VizNative/include"'
+        SWIFT_INCLUDE_PATHS: '$(inherited) "$(SRCROOT)/Sources/ARM64VizNative/include"'
+  ARM64InterpreterTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/ARM64InterpreterTests
+    settings:
+      base:
+        SDKROOT: auto
+        PRODUCT_BUNDLE_IDENTIFIER: me.gmoran.pinecone64.ARM64InterpreterTests
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+    dependencies:
+      - target: ARM64Interpreter
+schemes:
+  Pinecone64:
+    build:
+      targets:
+        ARM64Interpreter: all
+    test:
+      config: Debug
+      targets:
+        - ARM64InterpreterTests
+    archive:
+      config: Release
