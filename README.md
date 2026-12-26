@@ -11,7 +11,7 @@ several guest operations with one precompiled handler. The guest bytes stay
 in ordinary read/write memory. The interpreter never emits host machine code.
 
 [Quick start](#quick-start) · [Installation](#installation) ·
-[Swift API](#swift-api) · [Instruction coverage](#instruction-coverage) ·
+[Shared-memory multicore](#shared-memory-multicore) · [Swift API](#swift-api) · [Instruction coverage](#instruction-coverage) ·
 [Execution pipeline](#execution-pipeline) · [Adaptive compressed execution](#adaptive-compressed-execution) ·
 [Memory and invalidation](#memory-and-invalidation) · [Benchmarks](#benchmarks) ·
 [Development](#development) · [License](#license)
@@ -22,8 +22,8 @@ in ordinary read/write memory. The interpreter never emits host machine code.
 | Guest | AArch64, selected A64 instructions, little-endian, 4 bytes per instruction |
 | Host | macOS 13+, iOS 17+ and iOS Simulator |
 | Implementation | Swift API over a C engine, with specialized paths for Apple silicon |
-| Execution | One synchronous CPU per instance, bounded by guest instructions |
-| Memory | Private contiguous RAM, configurable guest base, 4 KiB guest pages |
+| Execution | One CPU per `Interpreter`, or 1–8 CPUs per `ARM64Machine` |
+| Memory | Contiguous RAM shared within a machine, configurable guest base, 4 KiB guest pages |
 | Dependencies | No external Swift packages, hypervisor, guest image or operating system required |
 | License | [GPL-2.0-or-later](#license) |
 
@@ -58,14 +58,81 @@ point, stack, data layout and any services the program expects.
 
 [Pinecone](https://github.com/guillermo-moran/Pinecone) uses the same CPU
 sources in a larger system. Its VM supplies virtual devices, interrupt delivery,
-address translation and vCPU scheduling. Its native Linux runtime has a
-separate C adapter. The standalone Swift API has no ELF loader, Linux syscall
+address translation and scheduling policy. Pinecone64 manages secondary
+threads and timed waits. Pinecone’s native Linux runtime uses a separate
+C adapter. The standalone Swift API has no ELF loader, Linux syscall
 implementation, board model or display. Loading an application binary into
 RAM alone will not start it.
 
 Use trusted guest programs. An instruction budget limits execution work,
 but the interpreter runs inside the host process and provides no process
 isolation.
+
+## Shared-memory multicore
+
+Use [ARM64Machine](Sources/ARM64Interpreter/ARM64Machine.swift) for
+1–8 cores running against the same zeroed RAM. Each core has its own
+registers, FPCR, FPSR, exclusive reservation, decoded blocks and ACE cache.
+This example gives each core a different argument and a separate output slot.
+
+```swift
+import ARM64Interpreter
+
+let machine = try ARM64Machine(coreCount: 4, memorySize: 8192)
+try machine.load([
+    0x9100_0400, // add x0, x0, #1
+    0xf900_0020, // str x0, [x1]
+    0xd440_0000  // hlt #0
+])
+for id in 0..<machine.coreCount {
+    var state = try machine.state(for: id)
+    state.x[0] = UInt64(id)
+    state.x[1] = UInt64(4096 + 8 * id)
+    try machine.setState(state, for: id)
+}
+let results = try machine.run(maxInstructionsPerCore: 100)
+print(results.map(\.steps)) // [3, 3, 3, 3]
+print(try machine.readMemory(at: 4120, count: 1)) // [4]
+```
+
+Core 0 runs on the calling thread. The other cores run on persistent
+workers. A round returns once all requested slices finish, with results
+in core ID order. Host scheduling determines the actual overlap. A single
+guest instruction stream still runs on one core.
+
+- All PCs start at `baseAddress`. Set independent entry points and stack
+  regions if the program needs them. Use `floatingPointState(for:)` and
+  `setFloatingPointState(fpcr:fpsr:for:)` for floating-point control and status.
+- Use `run(instructionBudgets: [1000, 0, 500, 0])` to leave two peers parked
+  or `step(core: 2)` to step just one CPU. The budget array must contain one
+  nonnegative value per core. Invalid budgets fail before any CPU runs.
+- Inspect each stop reason. A fault, wait or halt affects only that core.
+  Waits leave the PC at the trapping word. The host handles the event and
+  advances the PC before resuming. A halted core remains stopped until its
+  state is edited. A thrown engine error can leave partial progress.
+- Serialize all host access to a machine. Read or change RAM and register
+  state between rounds. Guest programs must synchronize competing accesses
+  with suitable instructions such as LDAXR and STLXR. Host writes invalidate
+  affected code in every core. Releasing the machine stops its workers.
+- The same memory layout and instruction limitations as `Interpreter` apply.
+  A machine supplies no operating system, peripheral devices or automatic
+  interrupt routing.
+
+### Embedding in a full-system VM
+
+[ARM64CoreCluster](Sources/ARM64Interpreter/ARM64CoreCluster.swift) is the
+scheduling layer used by both the flat machine and Pinecone. Each secondary
+implements `ARM64CoreWorker` with its own stable condition variable. The
+cluster calls `nextAction()` with that lock held. Return `.park` for an
+indefinite wait, `.wait(nanoseconds:)` for a deadline, or `.run` with a
+bounded slice. The slice executes outside the lock. Publish readiness and
+signal under the same condition to avoid lost wakeups. Each wake rechecks
+the predicate, including early and spurious wakes.
+
+The embedding host owns primary execution, devices, guest timers and
+interrupt semantics. Call `stop()` from the host outside worker callbacks
+and locks. All workers receive the stop request before the cluster joins
+them. Keep slices bounded so shutdown can progress.
 
 ## Installation
 

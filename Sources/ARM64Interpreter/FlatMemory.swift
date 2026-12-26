@@ -11,9 +11,8 @@ final class FlatMemory {
     let count: Int
     private let memory: OpaquePointer
     private let bytes: UnsafeMutablePointer<UInt8>
-    private let cache: OpaquePointer
 
-    init(base: UInt64, count: Int, cache: OpaquePointer) throws {
+    init(base: UInt64, count: Int) throws {
         guard count > 0, count % 4096 == 0, base % 4096 == 0,
               UInt64(count - 1) <= UInt64.max - base else {
             throw InterpreterError.invalidMemoryLayout
@@ -25,7 +24,6 @@ final class FlatMemory {
         self.bytes = avz_guest_memory_bytes(memory)
         self.base = base
         self.count = count
-        self.cache = cache
     }
 
     deinit {
@@ -50,10 +48,9 @@ final class FlatMemory {
         guard source.count > 0, let from = source.baseAddress else { return }
         UnsafeMutableRawPointer(bytes + start).copyMemory(from: from, byteCount: source.count)
         avz_guest_memory_note_write(memory, start, source.count)
-        avz_native_block_cache_invalidate_physical_range(cache, address, UInt64(source.count))
     }
 
-    func makeFastPath() throws -> OpaquePointer {
+    func makeFastPath(cache: OpaquePointer) throws -> OpaquePointer {
         guard let path = avz_native_memory_fast_path_create_flat(memory, base, cache) else {
             throw InterpreterError.allocationFailed
         }

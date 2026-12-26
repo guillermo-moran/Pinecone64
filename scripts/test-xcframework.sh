@@ -18,6 +18,13 @@ try cpu.load([0xd280_0520, 0x9100_0400, 0xd440_0000])
 let result = try cpu.run(maxInstructions: 100)
 precondition(result.steps == 3 && result.reason == .halted && cpu.state[register: 0] == 42)
 print(result.steps, result.reason, cpu.state[register: 0])
+
+let machine = try ARM64Machine(coreCount: 2, memorySize: 4096)
+try machine.load([0x9100_0400, 0xd440_0000])
+let results = try machine.run(maxInstructionsPerCore: 4)
+let secondary = try machine.state(for: 1)
+precondition(results.map(\.steps) == [2, 2] && secondary.x[0] == 1)
+print("Multicore client passed")
 SWIFT
 
 build_client() {

@@ -86,15 +86,19 @@ public final class Interpreter {
 
     /// Both the base and the positive size must be multiples of 4096 bytes.
     /// The initial program counter is the base address. All other registers are zero.
-    public init(memorySize: Int, baseAddress: UInt64 = 0) throws {
+    public convenience init(memorySize: Int, baseAddress: UInt64 = 0) throws {
+        try self.init(ram: FlatMemory(base: baseAddress, count: memorySize))
+    }
+
+    init(ram: FlatMemory) throws {
         let engine = NativeEngine()
         guard engine.context != nil, let cache = engine.cache else {
             throw InterpreterError.allocationFailed
         }
         self.engine = engine
-        self.hostState = CPUState(pc: baseAddress)
-        self.ram = try FlatMemory(base: baseAddress, count: memorySize, cache: cache)
-        self.path = try ram.makeFastPath()
+        self.hostState = CPUState(pc: ram.base)
+        self.ram = ram
+        self.path = try ram.makeFastPath(cache: cache)
     }
 
     deinit {
@@ -106,6 +110,7 @@ public final class Interpreter {
         let start = address ?? baseAddress
         guard start % 4 == 0 else { throw InterpreterError.misalignedCode(address: start) }
         try instructions.withUnsafeBytes { try ram.write($0, at: start) }
+        invalidateCode(at: start, count: instructions.count * 4)
     }
 
     public func readMemory(at address: UInt64, count: Int) throws -> [UInt8] {
@@ -114,6 +119,12 @@ public final class Interpreter {
 
     public func writeMemory(_ bytes: [UInt8], at address: UInt64) throws {
         try bytes.withUnsafeBytes { try ram.write($0, at: address) }
+        invalidateCode(at: address, count: bytes.count)
+    }
+
+    func invalidateCode(at address: UInt64, count: Int) {
+        guard count > 0 else { return }
+        avz_native_block_cache_invalidate_physical_range(engine.cache, address, UInt64(count))
     }
 
     public func step() throws -> ExecutionResult {
@@ -210,7 +221,7 @@ public final class Interpreter {
     }
 }
 
-private extension CPUState {
+extension CPUState {
     func validate() throws {
         guard x.count == 31, v.count == 32 else { throw InterpreterError.invalidState }
         switch (exclusiveReservationAddress, exclusiveReservationSize, exclusiveReservationGeneration) {

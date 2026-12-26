@@ -7,11 +7,14 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		168351B4CACC39756BBAE252 /* ARM64CoreCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D284D2D0578AFB43F3B0AF1 /* ARM64CoreCluster.swift */; };
 		2ADE71366489BFC70E9DEF8E /* ARM64Interpreter.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 6B90B78E634356B6670B5F4F /* ARM64Interpreter.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		385AAE557C5585C510E58CAB /* FlatMemory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F83DE236BFACA13D129F8C1 /* FlatMemory.swift */; };
 		3C56B76EC8D522E83581FE2C /* CPUState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83DF0D96477529148CDDB0B2 /* CPUState.swift */; };
 		47EED678C0C69BC6DFE71082 /* ARM64VizNative.c in Sources */ = {isa = PBXBuildFile; fileRef = 998E96BB94D8155A37C419CF /* ARM64VizNative.c */; };
+		4A919B492CC31592FE693739 /* ARM64Machine.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED7FCF99038FF2DFBE709E62 /* ARM64Machine.swift */; };
 		4E99CCC2E86FE3974EE9463E /* ARM64VizSparseRAM.c in Sources */ = {isa = PBXBuildFile; fileRef = 3D88783FE96392D0559B6D22 /* ARM64VizSparseRAM.c */; };
+		5045067F73BE05120498D488 /* MulticoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B90598860B2077B22CDC6973 /* MulticoreTests.swift */; };
 		5DA8E266B907697E9FFB09FB /* ARM64Interpreter.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6B90B78E634356B6670B5F4F /* ARM64Interpreter.framework */; };
 		84437C57DC0FECE84B04CCCC /* NativeEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04817D471097F955DAF98EC3 /* NativeEngine.swift */; };
 		95500DE5A2EE9B048E828671 /* ARM64VizBlockCache.c in Sources */ = {isa = PBXBuildFile; fileRef = 732A9F7DDCF31A6B5642884C /* ARM64VizBlockCache.c */; };
@@ -48,6 +51,7 @@
 		04817D471097F955DAF98EC3 /* NativeEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeEngine.swift; sourceTree = "<group>"; };
 		0C63F70CA63E7C2CDCCB5EC5 /* ace_dictionary_generated.inc */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.pascal; path = ace_dictionary_generated.inc; sourceTree = "<group>"; };
 		133C70F8CC1698188A854861 /* ARM64VizFixedBridge.inc */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.pascal; path = ARM64VizFixedBridge.inc; sourceTree = "<group>"; };
+		1D284D2D0578AFB43F3B0AF1 /* ARM64CoreCluster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARM64CoreCluster.swift; sourceTree = "<group>"; };
 		1E562F691A94A6855A46FE38 /* ARM64VizGuardPredicate.inc */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.pascal; path = ARM64VizGuardPredicate.inc; sourceTree = "<group>"; };
 		27038A049C24CF2AFE63FC66 /* ARM64VizHotStream.inc */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.pascal; path = ARM64VizHotStream.inc; sourceTree = "<group>"; };
 		2DA70ED6F77ED1227BDB197C /* ARM64VizHotMemory.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizHotMemory.h; sourceTree = "<group>"; };
@@ -70,10 +74,12 @@
 		A02D8E9859FE6D261E78D36C /* Interpreter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Interpreter.swift; sourceTree = "<group>"; };
 		A32E7CA340EDA441D987793C /* ARM64VizGuestMemoryInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizGuestMemoryInternal.h; sourceTree = "<group>"; };
 		B669CEE5C0618AF7418307F9 /* ARM64VizCompactInternal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizCompactInternal.h; sourceTree = "<group>"; };
+		B90598860B2077B22CDC6973 /* MulticoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MulticoreTests.swift; sourceTree = "<group>"; };
 		BF2A0F584DBAA52310BEE815 /* ace_plan.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ace_plan.h; sourceTree = "<group>"; };
 		CDB4A5E69CADEA266E3CDEF9 /* ARM64VizFixedLoop.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizFixedLoop.h; sourceTree = "<group>"; };
 		D40A8BA031527A224FEA26CF /* ARM64VizNativeGuard.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizNativeGuard.h; sourceTree = "<group>"; };
 		EA8109A2455BF836C40834A4 /* ARM64VizBlockStorage.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizBlockStorage.h; sourceTree = "<group>"; };
+		ED7FCF99038FF2DFBE709E62 /* ARM64Machine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARM64Machine.swift; sourceTree = "<group>"; };
 		F0AE69A72740ADE97BCD67B5 /* ARM64VizCompact.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizCompact.h; sourceTree = "<group>"; };
 		F6E6C3EDF97B804FE8D406FE /* ARM64VizSparseRAM.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizSparseRAM.h; sourceTree = "<group>"; };
 		F72182A3B5570361D363E890 /* ARM64VizNative.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ARM64VizNative.h; sourceTree = "<group>"; };
@@ -115,6 +121,7 @@
 			isa = PBXGroup;
 			children = (
 				96A1238FEA5AB7DA2BC57F3A /* InterpreterTests.swift */,
+				B90598860B2077B22CDC6973 /* MulticoreTests.swift */,
 			);
 			path = ARM64InterpreterTests;
 			sourceTree = "<group>";
@@ -189,6 +196,8 @@
 		F7E1286F7470093178231947 /* ARM64Interpreter */ = {
 			isa = PBXGroup;
 			children = (
+				1D284D2D0578AFB43F3B0AF1 /* ARM64CoreCluster.swift */,
+				ED7FCF99038FF2DFBE709E62 /* ARM64Machine.swift */,
 				83DF0D96477529148CDDB0B2 /* CPUState.swift */,
 				6F83DE236BFACA13D129F8C1 /* FlatMemory.swift */,
 				A02D8E9859FE6D261E78D36C /* Interpreter.swift */,
@@ -273,6 +282,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				168351B4CACC39756BBAE252 /* ARM64CoreCluster.swift in Sources */,
+				4A919B492CC31592FE693739 /* ARM64Machine.swift in Sources */,
 				95500DE5A2EE9B048E828671 /* ARM64VizBlockCache.c in Sources */,
 				B8F24899F9E0A4D9CA6F95D0 /* ARM64VizGuestMemory.c in Sources */,
 				47EED678C0C69BC6DFE71082 /* ARM64VizNative.c in Sources */,
@@ -289,6 +300,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C8EE2592C82E2EACFA19A7E2 /* InterpreterTests.swift in Sources */,
+				5045067F73BE05120498D488 /* MulticoreTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
