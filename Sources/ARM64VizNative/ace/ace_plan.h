@@ -177,8 +177,9 @@ static inline void ace_plan_build(ACEPlanCache *cache, ACEPlanEntry *entry) {
         unsigned i = end - 1;
         choices[i] = (ACEPlanStep){0, (uint8_t)i, 1};
         costs[i] = ACE_SCALAR_COST + costs[end];
-        if (!plan->ops[i].kind) continue;
-        for (unsigned id = 1; id <= ACE_TOKEN_COUNT; ++id) {
+        if (end == n) continue;
+        unsigned first = ace_pair_head[plan->ops[i].kind][plan->ops[end].kind];
+        for (unsigned id = first; id; id = ace_pair_next[id]) {
             unsigned length = ace_match(id, plan->ops + i, n - i);
             if (!length || length > n - i) continue;
             unsigned token_cost = cache->learned_cost[id];

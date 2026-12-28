@@ -448,11 +448,14 @@ count. Compression applies to the execution plan. The bytes in guest RAM
 remain available for inspection, patching and single-stepping.
 
 The [generated dictionary](Sources/ARM64VizNative/ace/ace_dictionary_generated.inc)
-contains **64 tokens** for patterns of two to four operations. Each token
+contains **84 tokens** for patterns of two to four operations. Each token
 selects precompiled code. The [normalizer](Sources/ARM64VizNative/ace/ace_dictionary.h)
 extracts widths, register indices, shifts and immediates from eligible words.
 Memory operations and other unsupported matches can remain individual steps
-in a mixed plan.
+in a mixed plan. IDs 65–84 extend the original 64 entries with patterns
+sampled during Raspberry Pi OS boot, Python, desktop startup and Chromium.
+The planner indexes the first two operations and visits matching candidates
+in token ID order before checking operands and costs.
 
 ### How a plan earns its place
 
@@ -610,7 +613,7 @@ layouts for an arm64 macOS build of revision `4a7d498`.
 | Memory fast path including translation tables | 4,011,712 bytes |
 | Block cache entry array | 32,768 × 328 bytes = 10.25 MiB |
 | Default decoded payload array, allocated on first use | 32,768 × 672 bytes = 21 MiB |
-| ACE plan cache including hints | 213,232 bytes |
+| ACE plan cache including hints | 213,248 bytes |
 
 These figures describe data structures and allocation sizes. Resident memory
 depends on touched pages, decoded paths, additional metadata and the host

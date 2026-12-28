@@ -98,7 +98,7 @@ many blocks, but ACE plans each block separately.
 | Probation table | 1,024 slots | Keeps one-off code out of the plan cache |
 | Trace hints | 2,048 slots | Avoids rebuilding the raw-word key at a known trace position |
 | Learned costs | One byte per token plus slot zero | Supplies estimates for future plan construction |
-| Complete plan cache including hints | 213,232 bytes on the measured arm64 build | Bounded by a 256 KiB compile-time assertion |
+| Complete plan cache including hints | 213,248 bytes on the measured arm64 build | Bounded by a 256 KiB compile-time assertion |
 
 A hash selects a set. A regular hit requires the same instruction count
 and exact 32-bit words. Identical code at different PCs can share a plan.
@@ -116,7 +116,7 @@ the normal lookup so their visit counters advance.
 The [normalizer](Sources/ARM64VizNative/ace/ace_dictionary.h) extracts the
 operation kind, width, registers, shifts and immediate fields. The
 [generated dictionary](Sources/ARM64VizNative/ace/ace_dictionary_generated.inc)
-defines 64 tokens, each covering two to four instructions. Token zero
+defines 84 tokens, each covering two to four instructions. Token zero
 represents a scalar step. A pattern must also pass operand and architectural
 checks. A sequence of matching mnemonics alone is insufficient.
 
@@ -131,6 +131,12 @@ checks. A sequence of matching mnemonics alone is insufficient.
 | 41 | MOVZ → MOVK → MOVK → MOVK | 9 |
 | 62 | CMP immediate → conditional branch | 9 |
 | 64 | CMP register → conditional branch | 9 |
+| 68 | LSR immediate → ADD immediate → ADD immediate | 11 |
+| 69 | MOVZ → SUB → MUL → ADD immediate | 13 |
+
+IDs 65–84 come from Pastel's four-core Raspberry Pi OS profiles. The planner
+indexes candidates by their first two operations in ascending token order.
+Operand guards and suffix costs still determine which candidate wins.
 
 ### Overlapping matches
 
@@ -387,7 +393,7 @@ same guest workload.
 The counted-loop shortcut contributes to both `fused_steps` and
 `token_dispatches`. Use `token_counts[id]` for the number of times a
 specific dictionary token ran. To isolate dictionary savings, sum
-`token_counts[id] × (pattern_length[id] − 1)` over IDs 1 through 64.
+`token_counts[id] × (pattern_length[id] − 1)` over IDs 1 through 84.
 
 Skip ratios with a zero denominator. A plan hit can still produce a
 scalar reference sample or a partial execution. Aggregate sample means
