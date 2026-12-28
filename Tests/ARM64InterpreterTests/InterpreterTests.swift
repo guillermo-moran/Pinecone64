@@ -5,6 +5,37 @@ final class InterpreterTests: XCTestCase {
     private let halt: UInt32 = 0xd440_0000
     private let increment: UInt32 = 0x9100_0400 // add x0, x0, #1
 
+    func testFloatMinMaxAcrossFourLanes() throws {
+        let cpu = try Interpreter(memorySize: 4096)
+        try cpu.load([0x6eb0_f881, // fminv s1, v4.4s (Chromium)
+                      0x6e30_f882, // fmaxv s2, v4.4s
+                      0x6eb0_c883, // fminnmv s3, v4.4s
+                      0x6e30_c884, // fmaxnmv s4, v4.4s (alias)
+                      halt])
+        func check(_ input: ARM64VectorRegister, _ expected: [UInt64],
+                   fpcr: UInt64 = 0, fpsr: UInt64 = 0) throws {
+            cpu.state.pc = cpu.baseAddress
+            cpu.fpcr = fpcr
+            cpu.fpsr = 0
+            cpu.state.v[4] = input
+            XCTAssertEqual(try cpu.run(maxInstructions: 4).steps, 4)
+            for (i, bits) in expected.enumerated() {
+                XCTAssertEqual(cpu.state.v[i+1], ARM64VectorRegister(low: bits, high: 0))
+            }
+            XCTAssertEqual(cpu.fpsr, fpsr)
+        }
+        try check(.init(low: 0x40400000_40000000, high: 0xc0800000_40800000),
+                  [0xc0800000, 0x40800000, 0xc0800000, 0x40800000])
+        try check(.init(low: 0x80000000, high: 0), [0x80000000, 0, 0x80000000, 0])
+        try check(.init(low: 0x7fc01234_3f800000, high: 0x40000000_c0000000),
+                  [0x7fc01234, 0x7fc01234, 0xc0000000, 0x40000000])
+        try check(.init(low: 0x7f801234_3f800000, high: 0x40000000_c0000000),
+                  [0x7fc00000, 0x7fc00000, 0xc0000000, 0x40000000],
+                  fpcr: 1 << 25, fpsr: 1)
+        try check(.init(low: 0x80000001, high: 1), [0x80000000, 0, 0x80000000, 0],
+                  fpcr: 1 << 24, fpsr: 1 << 7)
+    }
+
     func testSingleStepAndHaltAtNonzeroBase() throws {
         let cpu = try Interpreter(memorySize: 4096, baseAddress: 0x4000_0000)
         try cpu.load([0xd280_0520, increment, halt]) // mov x0, #41

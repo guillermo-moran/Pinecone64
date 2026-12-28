@@ -1128,11 +1128,58 @@ AVZ_INSTRUCTION_HANDLER(SIMD_INTEGER_MINMAX)
     return 1;
 }
 
+/* One node of a single-precision AdvSIMD reduction. Work on the
+ * encodings so host FP settings cannot change NaN payloads or zero signs. */
+static uint32_t avz_reduce_minmax_f32(AVZNativeCPU *cpu, uint32_t a, uint32_t b,
+                                      int minimum, int numeric) {
+    const uint32_t sign = UINT32_C(0x80000000);
+    const uint32_t quiet = UINT32_C(0x00400000);
+    const uint32_t inf = UINT32_C(0x7f800000);
+    if (cpu->fpcr & (1u << 24)) { /* FZ */
+        if ((a & ~sign) != 0 && (a & ~sign) < (1u << 23)) {
+            a &= sign;
+            cpu->fpsr |= 1u << 7; /* IDC */
+        }
+        if ((b & ~sign) != 0 && (b & ~sign) < (1u << 23)) {
+            b &= sign;
+            cpu->fpsr |= 1u << 7;
+        }
+    }
+    int a_nan = (a & ~sign) > inf;
+    int b_nan = (b & ~sign) > inf;
+    if (a_nan || b_nan) {
+        int a_signaling = a_nan && !(a & quiet);
+        int b_signaling = b_nan && !(b & quiet);
+        if (a_signaling || b_signaling) {
+            cpu->fpsr |= 1u; /* IOC */
+        } else if (numeric && a_nan != b_nan) {
+            return a_nan ? b : a;
+        }
+        if (cpu->fpcr & (1u << 25)) return inf | quiet; /* DN */
+        return (a_signaling || (!b_signaling && a_nan) ? a : b) | quiet;
+    }
+    /* Monotonic keys put -0 immediately below +0. */
+    uint32_t ka = (a & sign) ? ~a : a ^ sign;
+    uint32_t kb = (b & sign) ? ~b : b ^ sign;
+    return (minimum ? ka < kb : ka > kb) ? a : b;
+}
+
 AVZ_INSTRUCTION_HANDLER(FP_SCALAR_MINMAX)
     uint8_t operation = instruction->flags & 3u;
     int is_double = (instruction->flags & 4u) != 0;
     int numeric = operation < 2u;
     int minimum = (operation & 1u) != 0;
+    if (instruction->flags & 32u) {
+        AVZNativeVectorRegister source = cpu->v[instruction->rn];
+        uint32_t lo = avz_reduce_minmax_f32(cpu, (uint32_t)source.low,
+            (uint32_t)(source.low >> 32), minimum, numeric);
+        uint32_t hi = avz_reduce_minmax_f32(cpu, (uint32_t)source.high,
+            (uint32_t)(source.high >> 32), minimum, numeric);
+        uint32_t value = avz_reduce_minmax_f32(cpu, lo, hi, minimum, numeric);
+        cpu->v[instruction->rd] = (AVZNativeVectorRegister){value, 0};
+        cpu->pc = pc + 4;
+        return 1;
+    }
     if ((instruction->flags & 8u) != 0u) {
         unsigned element_bits = is_double ? 64u : 32u;
         unsigned vector_bits = (instruction->flags & 16u) != 0u ? 128u : 64u;

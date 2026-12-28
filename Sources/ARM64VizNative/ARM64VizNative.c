@@ -3929,6 +3929,22 @@ int avz_native_decode_instruction(uint32_t instruction, AVZNativeInstruction *de
         return 1;
     }
 
+    /* FMAXNMV/FMINNMV/FMAXV/FMINV Sd, Vn.4S. Only the four-lane
+     * single-precision forms use these encodings. Bit 5 selects reduction
+     * in the min/max handler, bits 1:0 match the elementwise operations. */
+    switch (instruction & UINT32_C(0xff7ffc00)) {
+    case UINT32_C(0x6e30c800):
+    case UINT32_C(0x6e30f800):
+        decoded->kind = AVZ_NATIVE_OP_FP_SCALAR_MINMAX;
+        decoded->rd = instruction & 31u;
+        decoded->rn = (instruction >> 5) & 31u;
+        decoded->flags = (uint8_t)(32u | ((instruction >> 11) & 2u) |
+                                   ((instruction >> 23) & 1u));
+        return 1;
+    default:
+        break;
+    }
+
     switch (instruction & UINT32_C(0xbfa0fc00)) {
     case UINT32_C(0x0e20c400):
     case UINT32_C(0x0ea0c400):
