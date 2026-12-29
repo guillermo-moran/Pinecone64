@@ -6,6 +6,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Immutable for one decoded block's lifetime. Recomputed on every refill. */
+int avz_native_classify_ace_candidate(const AVZNativeInstruction *, size_t);
+int avz_native_decoded_block_ace_candidate(const AVZNativeDecodedBlock *);
 /* Private, one-way native adapter opt-in BEFORE the first decoded block.
  * The owner promises instruction callbacks cannot clear/recycle this cache;
  * invalidation is deferred to a checkpoint outside active decoded execution.

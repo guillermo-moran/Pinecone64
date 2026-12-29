@@ -1703,26 +1703,20 @@ void avz_native_memory_fast_path_apply_tlbi(
     fast_path->translation_fault_pending = 0;
 }
 
-static void avz_fast_synchronize_shared_translation_epoch(
+/* Keep the journal copy and its stack frame off ordinary TLB hits. */
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void avz_fast_replay_shared_translations(
     AVZNativeMemoryFastPath *fast_path
 ) {
-    if (fast_path == NULL || fast_path->guest_memory == NULL) {
-        return;
-    }
-    uint64_t epoch = atomic_load_explicit(
-        &fast_path->guest_memory->translation_epoch,
-        memory_order_relaxed
-    );
-    if (epoch == fast_path->observed_shared_translation_epoch) {
-        return;
-    }
     /* Copy under the publication lock; never access a peer's private TLB.
      * Acquiring this lock also publishes the preceding page-table writes. */
     AVZGuestMemory *memory = fast_path->guest_memory;
     AVZNativeTLBI pending[AVZ_TLBI_JOURNAL_COUNT];
     size_t count = 0;
     avz_translation_lock(memory);
-    epoch = atomic_load_explicit(
+    uint64_t epoch = atomic_load_explicit(
         &memory->translation_epoch, memory_order_relaxed
     );
     uint64_t observed = fast_path->observed_shared_translation_epoch;
@@ -1741,6 +1735,16 @@ static void avz_fast_synchronize_shared_translation_epoch(
     }
     if (count != 0) avz_fast_invalidate_decoded_mappings(fast_path);
     fast_path->observed_shared_translation_epoch = epoch;
+}
+
+static inline void avz_fast_synchronize_shared_translation_epoch(
+    AVZNativeMemoryFastPath *fast_path
+) {
+    if (fast_path && fast_path->guest_memory &&
+        atomic_load_explicit(&fast_path->guest_memory->translation_epoch,
+            memory_order_relaxed) != fast_path->observed_shared_translation_epoch) {
+        avz_fast_replay_shared_translations(fast_path);
+    }
 }
 
 void avz_native_memory_fast_path_synchronize_translations(
@@ -1803,26 +1807,19 @@ static void avz_fast_refresh_translation_context_tags(
     uint16_t asid = avz_stage1_asid(state);
     if (asid != fast_path->translation_asid) avz_fast_clear_hot_tlbs(fast_path);
     fast_path->translation_asid = asid;
-    fast_path->low_translation_context_tag =
+    const uint64_t low =
         avz_fast_translation_context_tag_for_ttbr(state, state->ttbr0_el1);
-    fast_path->high_translation_context_tag =
+    const uint64_t high =
         avz_fast_translation_context_tag_for_ttbr(state, state->ttbr1_el1);
-    fast_path->low_translation_context_hash =
-        avz_fast_mix_u64(fast_path->low_translation_context_tag);
-    fast_path->high_translation_context_hash =
-        avz_fast_mix_u64(fast_path->high_translation_context_tag);
-}
-
-static uint64_t avz_fast_translation_context_tag(
-    const AVZNativeMemoryFastPath *fast_path,
-    uint64_t virtual_address
-) {
-    if (!fast_path->native_translation_enabled) {
-        return 0;
+    fast_path->low_translation_context_hash = avz_fast_mix_u64(low);
+    fast_path->high_translation_context_hash = avz_fast_mix_u64(high);
+    if (fast_path->native_translation_enabled) {
+        uint64_t *tags = fast_path->translation_context_tags;
+        tags[0] = low;
+        tags[1] = avz_native_stage1_uses_ttbr1(state, UINT64_C(1) << 63) ? high : low;
+        tags[2] = avz_native_stage1_uses_ttbr1(state, UINT64_C(1) << 55) ? high : low;
+        tags[3] = high;
     }
-    return avz_native_stage1_uses_ttbr1(&fast_path->translation_state, virtual_address)
-        ? fast_path->high_translation_context_tag
-        : fast_path->low_translation_context_tag;
 }
 
 static uint64_t avz_fast_translation_context_hash(
@@ -2131,45 +2128,15 @@ static int avz_fast_translate_cold(
     uint8_t is_write,
     uint64_t *physical_address,
     uint8_t **host_address,
-    int allow_callback
+    AVZNativeFastTLBEntry *hot,
+    uint64_t context_tag
 ) {
-    if (fast_path == 0 || fast_path->ram == 0 || physical_address == 0 ||
-        !avz_fast_width_supported(width)) {
-        return 0;
-    }
-    uint64_t page_offset = virtual_address & (AVZ_FAST_PAGE_SIZE - 1u);
-    if (page_offset + width > AVZ_FAST_PAGE_SIZE) {
-        return 0;
-    }
-
-    uint64_t virtual_page = virtual_address >> AVZ_FAST_PAGE_SHIFT;
-    uint64_t context_tag = avz_fast_translation_context_tag(
-        fast_path,
-        virtual_address
-    );
-    size_t hot_index = (size_t)(
-        (virtual_page ^ (context_tag >> AVZ_FAST_PAGE_SHIFT)) &
-        (AVZ_FAST_DATA_HOT_COUNT - 1u)
-    );
-    AVZNativeFastTLBEntry *hot = is_write
-        ? &fast_path->write_hot[hot_index]
-        : &fast_path->read_hot[hot_index];
+    /* avz_fast_translate already checked the width, page bounds and direct
+     * slot. Reuse its tag and refill that slot from the associative TLB. */
+    const uint64_t virtual_page = virtual_address >> AVZ_FAST_PAGE_SHIFT;
+    const uint64_t page_offset = virtual_address & (AVZ_FAST_PAGE_SIZE - 1u);
     uint64_t physical_page;
     uint8_t *host_page;
-    if (hot->valid && hot->generation == fast_path->hot_translation_generation &&
-        hot->contiguous_span >= page_offset + width &&
-        hot->virtual_page == virtual_page &&
-        hot->context_tag == context_tag) {
-        physical_page = hot->physical_page;
-        host_page = hot->host_page;
-        if (is_write) {
-            AVZ_MEMORY_STAT_INCREMENT(fast_path, write_tlb_hits);
-        } else {
-            AVZ_MEMORY_STAT_INCREMENT(fast_path, read_tlb_hits);
-        }
-        goto translated;
-    }
-
     uint64_t page_hash = virtual_page ^ (virtual_page >> 11) ^
         (virtual_page >> 23) ^
         avz_fast_translation_context_hash(fast_path, virtual_address);
@@ -2217,7 +2184,7 @@ static int avz_fast_translate_cold(
                 is_write
                     ? AVZ_NATIVE_MEMORY_ACCESS_WRITE
                     : AVZ_NATIVE_MEMORY_ACCESS_READ,
-                allow_callback ? fast_path->translate_ram : NULL,
+                fast_path->translate_ram,
                 &translated,
                 &metadata
             )) {
@@ -2272,7 +2239,6 @@ static int avz_fast_translate_cold(
     *hot = *entry;
     hot->generation = fast_path->hot_translation_generation;
 
-translated:
     if (physical_page > UINT64_MAX - page_offset) {
         return AVZ_FAST_TRANSLATION_FAILED;
     }
@@ -2364,7 +2330,8 @@ static inline int avz_fast_translate(
         is_write,
         physical_address,
         host_address,
-        1
+        hot,
+        context_tag
     );
 }
 
@@ -4083,6 +4050,8 @@ void avz_native_memory_fast_path_set_stage1_translation(
     if (state == NULL) {
         if (fast_path->native_translation_enabled) {
             fast_path->native_translation_enabled = 0;
+            memset(fast_path->translation_context_tags, 0,
+                sizeof(fast_path->translation_context_tags));
             avz_fast_invalidate_decoded_mappings(fast_path);
             avz_fast_clear_tlbs(fast_path);
         }
@@ -4480,6 +4449,12 @@ int avz_native_fast_memory_read_pair(
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
 
+    /* A certified LDP can use the same direct TLB and observer test as
+     * scalar loads. A miss has no side effects and retries both elements. */
+    if (second_value && avz_native_fast_memory_try_read_hot_impl(
+            fast_path, virtual_address, width, first_value, second_value))
+        return 1;
+
     uint64_t first_physical = 0;
     uint64_t second_physical = 0;
     uint8_t *first_host = NULL;
@@ -4550,6 +4525,12 @@ int avz_native_fast_memory_write_pair(
     uint64_t second_value
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
+
+    /* STP to an unobserved RAM page needs only one dirty-page commit.
+     * Observed, unaligned and split pairs still take the locked path. */
+    if (avz_native_fast_memory_try_write_hot_impl(
+            fast_path, virtual_address, width, first_value, 0, 1, second_value))
+        return 1;
 
     uint64_t first_physical = 0;
     uint64_t second_physical = 0;
