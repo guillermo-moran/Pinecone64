@@ -92,13 +92,14 @@ many blocks, but ACE plans each block separately.
 
 ### Cache identity and limits
 
-When decoding a block, Pinecone64 checks whether any adjacent instruction
-kinds could start a dictionary token. Blocks with no such pair skip the
-plan hash and cache probes. A composed trace copies this eligibility bit
-for each constituent block, so the decision expires with the code that
-produced it. These skips count as negative hints and still participate
-in miss timing. A possible pair always goes through normal planning and
-operand checks. The separate counted-loop handler remains eligible.
+When decoding a block within the plan limit, Pinecone64 checks candidate
+pairs against the full token length, instruction kinds and operand guards.
+Blocks without a match skip the plan hash and cache probes. A composed
+trace can also skip planning if the only match is a final compare and
+conditional branch already covered by its compare-branch handler. An
+earlier match keeps the block eligible. These decisions expire with the
+decoded code. Skips count as negative hints and participate in miss
+timing. The separate counted-loop handler remains eligible.
 
 | Structure per ACE-enabled execution context | Capacity | Purpose |
 | --- | ---: | --- |
@@ -113,11 +114,14 @@ and exact 32-bit words. Identical code at different PCs can share a plan.
 PC-relative operations use the current guest PC. If all four ways are
 occupied, the least recently used entry in that set is replaced.
 
-Inside a validated trace, a position hint can reuse an active plan or
-skip a known scalar-only block. The trace position, slot generation and
-length must match. Reusing a slot changes its generation. A generation
-wrap clears the hint table. Warming and demoted entries still go through
-the normal lookup so their visit counters advance.
+Inside a validated trace, only blocks with a possible token receive a
+hint position. When the trace repeats a loop, each copy of a block
+shares its original position. Each visit still advances the sampling
+schedule. A hint identifies a cache entry if the trace position, slot
+generation and instruction count all match.
+Reusing a slot changes its generation. A generation wrap clears the hint
+table. Warming and demoted entries use the same visit counters and
+promotion rules as a regular lookup without rebuilding the raw-word key.
 
 ## How the planner chooses a plan
 

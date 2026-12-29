@@ -7,6 +7,7 @@
 extern "C" {
 #endif
 /* Immutable for one decoded block's lifetime. Recomputed on every refill. */
+enum { AVZ_ACE_NONE, AVZ_ACE_CANDIDATE, AVZ_ACE_COMPARE_EXIT };
 int avz_native_classify_ace_candidate(const AVZNativeInstruction *, size_t);
 int avz_native_decoded_block_ace_candidate(const AVZNativeDecodedBlock *);
 /* Private, one-way native adapter opt-in BEFORE the first decoded block.

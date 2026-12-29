@@ -18,6 +18,7 @@ enum {
     ACE_PLAN_WAYS = 4,
     ACE_PROBATION_SLOTS = 1024,
     ACE_TRACE_HINTS = 2048,
+    ACE_SAMPLE_LIMIT = 3u << 24,
     ACE_SCALAR_COST = 8,
     ACE_WARMUP = 8
 };
@@ -39,21 +40,23 @@ typedef struct {
 
 typedef struct {
     ACEPlan plan;
-    uint32_t words[ACE_PLAN_LIMIT];
-    unsigned visits;
-    unsigned threshold;
-    unsigned penalty;
-    unsigned samples;
-    uint64_t retired;
-    uint64_t dispatches;
-    uint64_t last_used;
+    /* A validated trace hit needs the plan's count, generation and visit
+     * metadata together. Raw words are only compared on a hint miss. */
     uint32_t hash;
-    uint32_t unmatched_samples;
-    uint64_t scalar_total_ns, fused_total_ns, timing_exit;
-    unsigned scalar_count, fused_count;
+    uint64_t last_used;
     uint16_t generation;
     bool compiled;
     bool active;
+    unsigned visits;
+    unsigned threshold;
+    unsigned samples;
+    uint64_t retired;
+    uint64_t dispatches;
+    uint32_t words[ACE_PLAN_LIMIT];
+    unsigned penalty;
+    uint32_t unmatched_samples;
+    uint64_t scalar_total_ns, fused_total_ns, timing_exit;
+    unsigned scalar_count, fused_count;
     bool timing_trace;
 } ACEPlanEntry;
 
@@ -205,6 +208,27 @@ static inline void ace_plan_build(ACEPlanCache *cache, ACEPlanEntry *entry) {
     entry->compiled = true;
 }
 
+/* Both a word match and a validated trace hint identify this exact entry.
+ * Warming and demoted entries must still advance their admission counters. */
+static inline const ACEPlan *ace_plan_visit(ACEPlanCache *cache, ACEPlanEntry *entry) {
+    entry->last_used = cache->lookups;
+    if (!entry->active) {
+        if (!entry->threshold || ++entry->visits < entry->threshold) return NULL;
+        if (!entry->compiled) {
+            uint64_t start = ace_clock_ns();
+            ace_plan_build(cache, entry);
+            uint64_t end = ace_clock_ns();
+            if (start && end >= start) cache->construction_ns += end - start;
+            ++cache->constructions;
+            if (!entry->threshold || entry->visits < entry->threshold) return NULL;
+        }
+        entry->active = true;
+        ++cache->promotions;
+    }
+    ++cache->hits;
+    return &entry->plan;
+}
+
 static inline const ACEPlan *ace_plan_lookup_words(ACEPlanCache *cache, const uint32_t *words,
                                                    unsigned count, uint32_t position) {
     if (!cache || !words || count < 2 || count > ACE_PLAN_LIMIT) return NULL;
@@ -245,22 +269,7 @@ static inline const ACEPlan *ace_plan_lookup_words(ACEPlanCache *cache, const ui
             position, (uint16_t)slot, entry->generation
         };
     }
-    entry->last_used = cache->lookups;
-    if (!entry->active) {
-        if (!entry->threshold || ++entry->visits < entry->threshold) return NULL;
-        if (!entry->compiled) {
-            uint64_t start = ace_clock_ns();
-            ace_plan_build(cache, entry);
-            uint64_t end = ace_clock_ns();
-            if (start && end >= start) cache->construction_ns += end - start;
-            ++cache->constructions;
-            if (!entry->threshold || entry->visits < entry->threshold) return NULL;
-        }
-        entry->active = true;
-        ++cache->promotions;
-    }
-    ++cache->hits;
-    return &entry->plan;
+    return ace_plan_visit(cache, entry);
 }
 
 static inline const ACEPlan *ace_plan_lookup(ACEPlanCache *cache, const uint32_t *words,
@@ -286,18 +295,11 @@ static inline const ACEPlan *ace_plan_lookup_decoded(ACEPlanCache *cache,
         const ACETraceHint hint = cache->hints[position % ACE_TRACE_HINTS];
         if (hint.position == position) {
             ACEPlanEntry *entry = &cache->entries[hint.slot];
-            /* A demoted or warming plan must still advance its admission
-             * counter. Only permanently scalar entries are negative hits. */
-            if (entry->generation == hint.generation && entry->plan.count == count &&
-                (entry->active || (entry->compiled && !entry->threshold))) {
-                entry->last_used = ++cache->lookups;
-                if (!entry->active) {
-                    ++cache->negative_hint_hits;
-                    return NULL;
-                }
-                ++cache->hint_hits;
-                ++cache->hits;
-                return &entry->plan;
+            if (entry->generation == hint.generation && entry->plan.count == count) {
+                ++cache->lookups;
+                if (entry->active) ++cache->hint_hits;
+                else if (entry->compiled && !entry->threshold) ++cache->negative_hint_hits;
+                return ace_plan_visit(cache, entry);
             }
         }
     }
@@ -313,13 +315,13 @@ typedef struct {
  * of visits and entire blocks on a separate 1/128, so no intermediate
  * timer read is charged to fusion. The multiplicative stride avoids always
  * sampling the same position in a power-of-two loop. */
-static inline const ACEPlan *ace_plan_sampled_lookup(ACEPlanCache *cache,
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static const ACEPlan *ace_plan_lookup_or_sample(ACEPlanCache *cache,
         const AVZNativeInstruction *instructions, unsigned count, uint32_t position,
-        int candidate, ACEPlanTrial *trial) {
-    *trial = (ACEPlanTrial){0};
-    if (count < 2 || count > ACE_PLAN_LIMIT) return NULL;
-    uint32_t sample = (uint32_t)cache->lookups * UINT32_C(0x9e3779b9);
-    uint64_t start = sample < (3u << 24) ? ace_clock_ns() : 0;
+        int candidate, ACEPlanTrial *trial, uint32_t sample) {
+    uint64_t start = sample < ACE_SAMPLE_LIMIT ? ace_clock_ns() : 0;
     const ACEPlan *plan = NULL;
     if (candidate) {
         plan = ace_plan_lookup_decoded(cache, instructions, count, position);
@@ -348,6 +350,25 @@ static inline const ACEPlan *ace_plan_sampled_lookup(ACEPlanCache *cache,
     }
     trial->begin = trial->arm == 1 ? ace_clock_ns() : start;
     return plan;
+}
+
+/* Most trace positions have no token. Handle an unsampled negative at
+ * dispatch, preserving the visit count and the miss sampling schedule. */
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline const ACEPlan *ace_plan_sampled_lookup(ACEPlanCache *cache,
+        const AVZNativeInstruction *instructions, unsigned count, uint32_t position,
+        int candidate, ACEPlanTrial *trial) {
+    *trial = (ACEPlanTrial){0};
+    if (count < 2 || count > ACE_PLAN_LIMIT) return NULL;
+    uint32_t sample = (uint32_t)cache->lookups * UINT32_C(0x9e3779b9);
+    if (!candidate && sample >= ACE_SAMPLE_LIMIT) {
+        ++cache->lookups;
+        ++cache->negative_hint_hits;
+        return NULL;
+    }
+    return ace_plan_lookup_or_sample(cache, instructions, count, position, candidate, trial, sample);
 }
 
 static inline void ace_plan_deactivate(ACEPlanCache *cache, ACEPlanEntry *entry) {
