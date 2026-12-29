@@ -28,9 +28,12 @@ typedef struct {
     uint8_t linked;
 } AVZBlockPageLink;
 
+typedef struct AVZBlockCacheEntry AVZBlockCacheEntry;
+
 typedef struct {
-    const AVZNativeDecodedBlock *target;
-    const uint64_t *target_serial_token;
+    /* Slots stay put for the lifetime of this cache. The serial distinguishes
+     * a recorded target from a later occupant of the same slot. */
+    AVZBlockCacheEntry *target;
     uint64_t target_serial;
     uint64_t last_used;
 } AVZBlockSuccessor;
@@ -146,7 +149,7 @@ static void avz_classify_block_semantics(AVZNativeDecodedBlock *block) {
 }
 
 
-typedef struct {
+struct AVZBlockCacheEntry {
     AVZNativeDecodedBlock block;
     uint64_t serial;
     uint64_t validated_code_mutation_epoch;
@@ -155,7 +158,7 @@ typedef struct {
     uint64_t last_used;
     uint8_t valid;
     uint8_t prefetched;
-} AVZBlockCacheEntry;
+};
 
 
 typedef struct {
@@ -507,11 +510,11 @@ static int avz_block_shared_code_pages_are_current(
     return 1;
 }
 
-static int avz_entry_code_is_current(
+static int avz_revalidate_entry(
     AVZNativeBlockCache *cache,
-    AVZBlockCacheEntry *entry
+    AVZBlockCacheEntry *entry,
+    uint64_t shared_epoch
 ) {
-    uint64_t shared_epoch = avz_guest_memory_load_code_epoch(cache->guest_memory);
     if (entry->validated_shared_code_mutation_epoch != shared_epoch) {
         if (!avz_block_shared_code_pages_are_current(cache, &entry->block)) {
             return 0;
@@ -546,6 +549,15 @@ static int avz_entry_code_is_current(
     }
     entry->validated_code_mutation_epoch = cache->code_mutation_epoch;
     return 1;
+}
+
+static inline int avz_entry_code_is_current(
+    AVZNativeBlockCache *cache, AVZBlockCacheEntry *entry
+) {
+    uint64_t shared_epoch = avz_guest_memory_load_code_epoch(cache->guest_memory);
+    if (entry->validated_shared_code_mutation_epoch == shared_epoch &&
+        entry->validated_code_mutation_epoch == cache->code_mutation_epoch) return 1;
+    return avz_revalidate_entry(cache, entry, shared_epoch);
 }
 
 static int avz_range_may_contain_code(
@@ -1289,6 +1301,10 @@ static int avz_decode_block(
             break;
         }
         pc += 4;
+        /* Callback-only caches cannot revalidate a second page after a
+         * remap. Defer its fetch until fallthrough. Native MMU caches
+         * validate both pages and can keep decoding across the boundary. */
+        if ((pc >> 12) != key_virtual_page && !cache->validate_mapping) break;
     }
     avz_classify_block_semantics(block);
     return AVZ_NATIVE_BLOCK_DECODE_OK;
@@ -1746,11 +1762,10 @@ static int avz_successor_is_current(
     AVZNativeBlockCache *cache,
     const AVZBlockSuccessor *successor
 ) {
-    return successor->target != NULL &&
+    return successor->target != NULL && successor->target->valid &&
         successor->target_serial != 0 &&
-        successor->target_serial_token != NULL &&
-        *successor->target_serial_token == successor->target_serial &&
-        avz_native_decoded_block_code_is_current(cache, successor->target);
+        successor->target->serial == successor->target_serial &&
+        avz_entry_code_is_current(cache, successor->target);
 }
 
 static const AVZNativeDecodedBlock *avz_find_successor(
@@ -1780,8 +1795,8 @@ static const AVZNativeDecodedBlock *avz_find_successor(
             continue;
         }
         int matches = match_pc
-            ? avz_block_keys_equal(&candidate->target->key, target_key)
-            : avz_block_contexts_equal(&candidate->target->key, target_key);
+            ? avz_block_keys_equal(&candidate->target->block.key, target_key)
+            : avz_block_contexts_equal(&candidate->target->block.key, target_key);
         if (matches && (best == NULL || candidate->last_used > best->last_used) &&
             avz_successor_is_current(cache, candidate)) {
             best = candidate;
@@ -1798,7 +1813,7 @@ static const AVZNativeDecodedBlock *avz_find_successor(
     if (target_serial != NULL) {
         *target_serial = best->target_serial;
     }
-    return best->target;
+    return &best->target->block;
 }
 
 const AVZNativeDecodedBlock *avz_native_decoded_block_find_successor(
@@ -1834,14 +1849,14 @@ void avz_native_decoded_block_record_successor(
 ) {
     AVZBlockCacheEntry *source_entry = (AVZBlockCacheEntry *)
         avz_entry_for_block(cache, source);
-    const AVZBlockCacheEntry *target_entry = avz_entry_for_block(cache, target);
+    AVZBlockCacheEntry *target_entry = (AVZBlockCacheEntry *)avz_entry_for_block(cache, target);
     if (source_entry == NULL || target_entry == NULL ||
         !source_entry->valid || !target_entry->valid ||
         source_serial == 0 || target_serial == 0 ||
         source_entry->serial != source_serial ||
         target_entry->serial != target_serial ||
         !avz_entry_code_is_current(cache, source_entry) ||
-        !avz_entry_code_is_current(cache, (AVZBlockCacheEntry *)target_entry)) {
+        !avz_entry_code_is_current(cache, target_entry)) {
         return;
     }
 
@@ -1850,7 +1865,7 @@ void avz_native_decoded_block_record_successor(
     AVZBlockSuccessor *oldest = &mutable_source->successors[0];
     for (size_t index = 0; index < 2; index++) {
         AVZBlockSuccessor *candidate = &mutable_source->successors[index];
-        if (candidate->target == target &&
+        if (candidate->target == target_entry &&
             candidate->target_serial == target_serial) {
             slot = candidate;
             break;
@@ -1871,8 +1886,7 @@ void avz_native_decoded_block_record_successor(
         mutable_source->successor_clock = 1;
     }
     *slot = (AVZBlockSuccessor){
-        .target = target,
-        .target_serial_token = &target_entry->serial,
+        .target = target_entry,
         .target_serial = target_serial,
         .last_used = mutable_source->successor_clock
     };

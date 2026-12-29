@@ -9035,21 +9035,39 @@ typedef struct {
     size_t count;
 } AVZACETraceCursor;
 
-/* The planner only considers tokens starting at a dictionary pair. This
- * necessary condition is independent of learned costs and cache residency. */
+/* A possible pair alone may lack its third operand or fail a register
+ * constraint. Check the same guards as the planner once, at decode, before
+ * spending any per-visit work on a block. Keep the first match: a terminal
+ * CMP/B.cond is also executable by the mapped trace suffix handler. */
 int avz_native_classify_ace_candidate(const AVZNativeInstruction *instructions, size_t count) {
-    if (count < 2) return 0;
-    unsigned previous = ace_normalize(instructions[0].raw).kind;
-    for (size_t i = 1; i < count; ++i) {
-        unsigned current = ace_normalize(instructions[i].raw).kind;
-        if (ace_pair_head[previous][current]) return 1;
-        previous = current;
+    if (count < 2) return AVZ_ACE_NONE;
+    if (count > ACE_PLAN_LIMIT) return AVZ_ACE_CANDIDATE;
+    ace_ir ops[ACE_PLAN_LIMIT];
+    size_t decoded = 0;
+    for (size_t i = 0; i + 1 < count; ++i) {
+        while (decoded <= i + 1) {
+            ops[decoded] = ace_normalize(instructions[decoded].raw);
+            ++decoded;
+        }
+        unsigned first = ace_pair_head[ops[i].kind][ops[i + 1].kind];
+        for (unsigned id = first; id; id = ace_pair_next[id]) {
+            size_t end = i + ace_patterns[id].length;
+            if (end > count) continue;
+            while (decoded < end) {
+                ops[decoded] = ace_normalize(instructions[decoded].raw);
+                ++decoded;
+            }
+            if (!ace_match(id, ops + i, (unsigned)(count - i))) continue;
+            if (i + 2 == count && ops[i + 1].kind == ACE_BCOND &&
+                (ops[i].kind == ACE_CMPI || ops[i].kind == ACE_CMPR))
+                return AVZ_ACE_COMPARE_EXIT;
+            return AVZ_ACE_CANDIDATE;
+        }
     }
-    return 0;
+    return AVZ_ACE_NONE;
 }
 
-static inline uint32_t avz_ace_trace_position(const AVZNativeExecutionSpan *, size_t);
-static inline int avz_ace_trace_candidate(const AVZNativeExecutionSpan *, size_t);
+static inline uint32_t avz_ace_trace_position(const AVZNativeExecutionSpan *, size_t, int *);
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
@@ -9079,8 +9097,10 @@ static inline const ACEPlan *avz_ace_enter_trace_block(ACEPlanCache *cache, AVZA
         size_t index, size_t count, uint64_t steps, uint64_t pc,
         const AVZNativeExecutionSpan *span, size_t block) {
     avz_ace_finish_trace_block(cache, cursor, stats, steps, pc);
+    int candidate;
+    uint32_t position = avz_ace_trace_position(span, block, &candidate);
     cursor->plan = ace_plan_sampled_lookup(cache, instructions + index, (unsigned)count,
-        avz_ace_trace_position(span, block), avz_ace_trace_candidate(span, block), &cursor->trial);
+        position, candidate, &cursor->trial);
     cursor->entry_steps = steps;
     if (cursor->plan)
         cursor->entry_savings = stats->fused_steps - stats->token_dispatches;
@@ -11774,7 +11794,9 @@ struct AVZNativeSuperblock {
     uint8_t *semantic_candidates;
     AVZNativeCompactOp *compact_ops;
     uint32_t ace_trace_first;
-    uint32_t ace_candidates;
+    /* Zero skips planning. Repeated copies of one block share a hint. */
+    uint8_t ace_hint_index[AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS];
+    uint8_t validation_count;
     uint16_t block_offsets[AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS + 1];
     const AVZNativeDecodedBlock
         *blocks[AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS];
@@ -11787,15 +11809,14 @@ struct AVZNativeSuperblock {
         code_page_generations[AVZ_NATIVE_SUPERBLOCK_MAX_CODE_PAGES];
 };
 
-static inline int avz_ace_trace_candidate(const AVZNativeExecutionSpan *span, size_t block) {
-    _Static_assert(AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS <= 32, "ACE candidate bitmap capacity");
-    return (span->superblock->ace_candidates >> block) & 1u;
-}
-
-static inline uint32_t avz_ace_trace_position(const AVZNativeExecutionSpan *span, size_t block) {
-    /* Only the validated, immutable trace executor passes a non-null trace cache. */
+static inline uint32_t avz_ace_trace_position(const AVZNativeExecutionSpan *span,
+                                             size_t block, int *candidate) {
+    _Static_assert(AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS <= UINT8_MAX, "ACE hint index capacity");
+    uint8_t index = span->superblock->ace_hint_index[block];
+    *candidate = index != 0;
+    /* Counter wrap disables old hints but must not disable their plans. */
     uint32_t first = span->superblock->ace_trace_first;
-    return first ? first + (uint32_t)block : 0;
+    return first && index ? first + (index - 1u) : 0;
 }
 
 static int avz_native_serial_token_matches(
@@ -13260,7 +13281,9 @@ static inline AVZNativeSuperblock *avz_native_validate_superblock(
             shared_code_mutation_epoch;
     if (superblock->code_mutation_epoch != code_mutation_epoch ||
         shared_code_changed) {
-        for (size_t slot = 0; slot < superblock->count; slot++) {
+        /* Composition copies a cycle's original slots, including their
+         * serial tokens. Revalidate the originals once per epoch change. */
+        for (size_t slot = 0; slot < superblock->validation_count; slot++) {
             /* The trace owns its instructions, but not these cache entries.
              * Never validate replacement code on behalf of the old trace. */
             if (!avz_native_serial_token_matches(
@@ -13268,16 +13291,6 @@ static inline AVZNativeSuperblock *avz_native_validate_superblock(
                     superblock->serials[slot])) {
                 superblock->valid = 0;
                 return NULL;
-            }
-            int duplicate = 0;
-            for (size_t earlier = 0; earlier < slot; earlier++) {
-                if (superblock->blocks[earlier] == superblock->blocks[slot]) {
-                    duplicate = 1;
-                    break;
-                }
-            }
-            if (duplicate) {
-                continue;
             }
             if (!avz_native_decoded_block_code_is_current(
                     cache,
@@ -13294,7 +13307,7 @@ static inline AVZNativeSuperblock *avz_native_validate_superblock(
     }
     if (superblock->requires_cache_residency &&
         superblock->mutation_epoch != mutation_epoch) {
-        for (size_t slot = 0; slot < superblock->count; slot++) {
+        for (size_t slot = 0; slot < superblock->validation_count; slot++) {
             if (!avz_native_serial_token_matches(
                     superblock->serial_tokens[slot],
                     superblock->serials[slot]
@@ -13531,6 +13544,8 @@ static AVZNativeSuperblock *avz_native_compose_superblock(
 
     const AVZNativeDecodedBlock *source = first_block;
     uint64_t source_serial = first_serial;
+    size_t cycle_length = 0;
+    size_t unique_count = 0;
     while (block_count < AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS) {
         if (generation != avz_native_block_cache_generation(cache) ||
             mutation_epoch != avz_native_block_cache_mutation_epoch(cache) ||
@@ -13539,24 +13554,31 @@ static AVZNativeSuperblock *avz_native_compose_superblock(
                 avz_native_block_cache_shared_code_mutation_epoch(cache)) {
             return NULL;
         }
-        uint64_t target_serial = 0;
-        const AVZNativeDecodedBlock *target = NULL;
         for (size_t earlier = 0; earlier + 1 < block_count; earlier++) {
             if (blocks[earlier] == source && serials[earlier] == source_serial) {
-                target = blocks[earlier + 1];
-                target_serial = serials[earlier + 1];
+                unique_count = block_count - 1;
+                cycle_length = unique_count - earlier;
                 break;
             }
         }
-        if (target == NULL) {
-            target = avz_native_decoded_block_find_recent_successor(
-                cache,
-                source,
-                source_serial,
-                key_template,
-                &target_serial
-            );
+        if (cycle_length) {
+            /* Successor selection repeats the first observed edge of a cycle.
+             * Expand only the offsets and slot identities here. The existing
+             * epoch checks below still guard publication of the whole trace. */
+            while (block_count < AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS) {
+                size_t from = block_count - cycle_length;
+                size_t length = block_offsets[from + 1] - block_offsets[from];
+                if (instruction_count + length > AVZ_NATIVE_SUPERBLOCK_MAX_INSTRUCTIONS) break;
+                blocks[block_count] = blocks[from];
+                serials[block_count] = serials[from];
+                instruction_count += length;
+                block_offsets[++block_count] = (uint16_t)instruction_count;
+            }
+            break;
         }
+        uint64_t target_serial = 0;
+        const AVZNativeDecodedBlock *target = avz_native_decoded_block_find_recent_successor(
+            cache, source, source_serial, key_template, &target_serial);
         if (target == NULL) {
             AVZNativeDirectLink *link = avz_native_find_recent_direct_link(
                 context,
@@ -13605,6 +13627,7 @@ static AVZNativeSuperblock *avz_native_compose_superblock(
     if (block_count < 2) {
         return NULL;
     }
+    if (!cycle_length) unique_count = block_count;
 
     size_t instruction_bytes = instruction_count * sizeof(AVZNativeInstruction);
     size_t pc_bytes = instruction_count * sizeof(uint64_t);
@@ -13628,7 +13651,7 @@ static AVZNativeSuperblock *avz_native_compose_superblock(
     memset(semantic_hints, 0, hint_bytes);
     memset(semantic_candidates, AVZ_NATIVE_SEMANTIC_NONE, candidate_bytes);
     size_t destination = 0;
-    for (size_t slot = 0; slot < block_count; slot++) {
+    for (size_t slot = 0; slot < unique_count; slot++) {
         const AVZNativeInstruction *block_instructions =
             avz_native_decoded_block_instructions(blocks[slot]);
         const uint8_t *block_semantic_candidates =
@@ -13663,6 +13686,19 @@ static AVZNativeSuperblock *avz_native_compose_superblock(
                     block_instructions + index, count - index);
         }
     }
+    /* Repeat the already classified body, doubling the available source
+     * each time. The final copy may end partway through a cycle. */
+    const size_t start = block_offsets[unique_count - cycle_length];
+    while (cycle_length && destination < instruction_count) {
+        size_t n = destination - start;
+        if (n > instruction_count - destination) n = instruction_count - destination;
+        memcpy(instructions + destination, instructions + start, n * sizeof(*instructions));
+        memcpy(instruction_pcs + destination, instruction_pcs + start, n * sizeof(*instruction_pcs));
+        memcpy(semantic_candidates + destination, semantic_candidates + start, n);
+        if (compact_ops)
+            memcpy(compact_ops + destination, compact_ops + start, n * sizeof(*compact_ops));
+        destination += n;
+    }
     if (generation != avz_native_block_cache_generation(cache) ||
         mutation_epoch != avz_native_block_cache_mutation_epoch(cache) ||
         code_epoch != avz_native_block_cache_code_mutation_epoch(cache) ||
@@ -13679,7 +13715,7 @@ static AVZNativeSuperblock *avz_native_compose_superblock(
     size_t physical_code_page_count = 0;
     size_t code_page_count = 0;
     int requires_cache_residency = 0;
-    for (size_t block_slot = 0; block_slot < block_count; block_slot++) {
+    for (size_t block_slot = 0; block_slot < unique_count; block_slot++) {
         size_t block_page_count =
             avz_native_decoded_block_code_page_count(blocks[block_slot]);
         for (size_t page_slot = 0;
@@ -13745,20 +13781,30 @@ static AVZNativeSuperblock *avz_native_compose_superblock(
     composed->code_mutation_epoch = code_epoch;
     composed->shared_code_mutation_epoch = shared_epoch;
     composed->count = (uint8_t)block_count;
+    composed->validation_count = (uint8_t)unique_count;
     composed->code_page_count = (uint8_t)code_page_count;
     composed->requires_cache_residency =
         (uint8_t)requires_cache_residency;
     composed->instruction_count = (uint16_t)instruction_count;
-    composed->ace_trace_first = avz_ace_reserve_positions(context, (uint32_t)block_count);
-    composed->ace_candidates = 0;
+    uint8_t hint_count = 0;
     for (size_t slot = 0; slot < block_count; slot++) {
-        if (avz_native_decoded_block_ace_candidate(blocks[slot]))
-            composed->ace_candidates |= UINT32_C(1) << slot;
         composed->blocks[slot] = blocks[slot];
+        composed->serials[slot] = serials[slot];
+        if (slot >= unique_count) {
+            size_t from = slot - cycle_length;
+            composed->ace_hint_index[slot] = composed->ace_hint_index[from];
+            composed->serial_tokens[slot] = composed->serial_tokens[from];
+            continue;
+        }
+        int candidate = avz_native_decoded_block_ace_candidate(blocks[slot]);
+        if (candidate == AVZ_ACE_COMPARE_EXIT &&
+            semantic_candidates[block_offsets[slot + 1] - 2] == AVZ_NATIVE_SEMANTIC_COMPARE_BRANCH)
+            candidate = AVZ_ACE_NONE;
+        composed->ace_hint_index[slot] = candidate ? ++hint_count : 0;
         composed->serial_tokens[slot] =
             avz_native_decoded_block_serial_token(cache, blocks[slot]);
-        composed->serials[slot] = serials[slot];
     }
+    composed->ace_trace_first = hint_count ? avz_ace_reserve_positions(context, hint_count) : 0;
     for (size_t slot = 0; slot < code_page_count; slot++) {
         composed->code_page_generation_tokens[slot] =
             code_page_generation_tokens[slot];
