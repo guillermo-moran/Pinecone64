@@ -1986,9 +1986,10 @@ AVZ_INSTRUCTION_HANDLER(SIMD_FP_CONVERT_TO_INTEGER)
 
 AVZ_INSTRUCTION_HANDLER(SIMD_SCALAR_SIGNED_INTEGER_TO_FP)
     int is_unsigned = (instruction->flags & 2) != 0;
-    if ((instruction->flags & 4u) != 0u) {
+    int vector = (instruction->flags & 4u) != 0u;
+    if (vector || instruction->shift_amount != 0u) {
         unsigned element_bits = (instruction->flags & 1u) != 0u ? 64u : 32u;
-        unsigned vector_bits = (instruction->flags & 8u) != 0u ? 128u : 64u;
+        unsigned vector_bits = vector ? ((instruction->flags & 8u) != 0u ? 128u : 64u) : element_bits;
         AVZNativeVectorRegister converted_vector = {0, 0};
         for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
             uint64_t source = read_vector_element(cpu, instruction->rn, lane, element_bits);
@@ -1996,12 +1997,18 @@ AVZ_INSTRUCTION_HANDLER(SIMD_SCALAR_SIGNED_INTEGER_TO_FP)
             if (element_bits == 64u) {
                 union { double value; uint64_t bits; } converted;
                 converted.value = is_unsigned ? (double)source : (double)(int64_t)source;
+                if (instruction->shift_amount != 0u) {
+                    converted.value = ldexp(converted.value, -(int)instruction->shift_amount);
+                }
                 converted_bits = converted.bits;
             } else {
                 union { float value; uint32_t bits; } converted;
                 converted.value = is_unsigned
                     ? (float)(uint32_t)source
                     : (float)(int32_t)(uint32_t)source;
+                if (instruction->shift_amount != 0u) {
+                    converted.value = ldexpf(converted.value, -(int)instruction->shift_amount);
+                }
                 converted_bits = converted.bits;
             }
             write_vector_element(&converted_vector, lane, element_bits, converted_bits);
@@ -2603,8 +2610,45 @@ AVZ_INSTRUCTION_HANDLER(SIMD_COMPARE_EQUAL_VECTOR)
     unsigned element_bits = instruction->bits;
     unsigned vector_bits = (instruction->flags & 1) != 0 ? 128 : 64;
     unsigned comparison = instruction->flags >> 1;
-    uint64_t lane_mask = mask_for_bits(element_bits);
     AVZNativeVectorRegister result = {0, 0};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Each lane is independent, so the 64-bit forms can discard the high half.
+    // Capture both operands before writing the result in case Rd aliases Rn/Rm.
+#define AVZ_COMPARE_LANES(width) \
+    case width: { \
+        const __auto_type a = vld1q_u##width((const uint##width##_t *)&cpu->v[instruction->rn]); \
+        const __auto_type b = vld1q_u##width((const uint##width##_t *)&cpu->v[instruction->rm]); \
+        const __auto_type x = vreinterpretq_s##width##_u##width(a); \
+        const __auto_type y = vreinterpretq_s##width##_u##width(b); \
+        __typeof__(vceqq_u##width(a, b)) matches; \
+        switch (comparison) { \
+        case 0:  matches = vceqq_u##width(a, b); break; \
+        case 1:  matches = vtstq_u##width(a, b); break; \
+        case 2:  matches = vcgtq_u##width(a, b); break; \
+        case 3:  matches = vcgeq_u##width(a, b); break; \
+        case 4:  matches = vceqzq_u##width(a); break; \
+        case 5:  matches = vcgtzq_s##width(x); break; \
+        case 6:  matches = vcgezq_s##width(x); break; \
+        case 7:  matches = vcltzq_s##width(x); break; \
+        case 8:  matches = vclezq_s##width(x); break; \
+        case 9:  matches = vcgtq_s##width(x, y); break; \
+        case 10: matches = vcgeq_s##width(x, y); break; \
+        default: return 0; \
+        } \
+        vst1q_u##width((uint##width##_t *)&result, matches); \
+        break; \
+    }
+    switch (element_bits) {
+        AVZ_COMPARE_LANES(8)
+        AVZ_COMPARE_LANES(16)
+        AVZ_COMPARE_LANES(32)
+        AVZ_COMPARE_LANES(64)
+        default: return 0;
+    }
+#undef AVZ_COMPARE_LANES
+    if (vector_bits == 64u) result.high = 0;
+#else
+    uint64_t lane_mask = mask_for_bits(element_bits);
     for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
         uint64_t lhs = read_vector_element(cpu, instruction->rn, lane, element_bits);
         uint64_t rhs = read_vector_element(cpu, instruction->rm, lane, element_bits);
@@ -2664,6 +2708,7 @@ AVZ_INSTRUCTION_HANDLER(SIMD_COMPARE_EQUAL_VECTOR)
         }
         write_vector_element(&result, lane, element_bits, matches ? lane_mask : 0);
     }
+#endif
     cpu->v[instruction->rd] = result;
     cpu->pc = pc + 4;
     return 1;
@@ -2752,10 +2797,15 @@ AVZ_INSTRUCTION_HANDLER(SIMD_REVERSE_ELEMENTS)
 AVZ_INSTRUCTION_HANDLER(SIMD_COUNT_SET_BITS)
     unsigned vector_bits = (instruction->flags & 1) != 0 ? 128 : 64;
     AVZNativeVectorRegister result = {0, 0};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    vst1q_u8((uint8_t *)&result, vcntq_u8(vld1q_u8((const uint8_t *)&cpu->v[instruction->rn])));
+    if (vector_bits == 64u) result.high = 0;
+#else
     for (unsigned lane = 0; lane < vector_bits / 8u; lane++) {
         uint8_t byte = (uint8_t)read_vector_element(cpu, instruction->rn, lane, 8);
         write_vector_element(&result, lane, 8, popcount_u8(byte));
     }
+#endif
     cpu->v[instruction->rd] = result;
     cpu->pc = pc + 4;
     return 1;
@@ -2765,6 +2815,16 @@ AVZ_INSTRUCTION_HANDLER(SIMD_COUNT_LEADING_ZEROS)
     unsigned element_bits = instruction->bits;
     unsigned vector_bits = (instruction->flags & 1u) != 0u ? 128u : 64u;
     AVZNativeVectorRegister result = {0, 0};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const AVZNativeVectorRegister *source = &cpu->v[instruction->rn];
+    switch (element_bits) {
+    case 8:  vst1q_u8((uint8_t *)&result, vclzq_u8(vld1q_u8((const uint8_t *)source))); break;
+    case 16: vst1q_u16((uint16_t *)&result, vclzq_u16(vld1q_u16((const uint16_t *)source))); break;
+    case 32: vst1q_u32((uint32_t *)&result, vclzq_u32(vld1q_u32((const uint32_t *)source))); break;
+    default: return 0;
+    }
+    if (vector_bits == 64u) result.high = 0;
+#else
     for (unsigned lane = 0; lane < vector_bits / element_bits; lane++) {
         uint64_t value = read_vector_element(
             cpu, instruction->rn, lane, element_bits
@@ -2774,6 +2834,7 @@ AVZ_INSTRUCTION_HANDLER(SIMD_COUNT_LEADING_ZEROS)
             count_leading_zeros_width(value, element_bits)
         );
     }
+#endif
     cpu->v[instruction->rd] = result;
     cpu->pc = pc + 4;
     return 1;

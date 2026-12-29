@@ -315,12 +315,19 @@ typedef struct {
  * sampling the same position in a power-of-two loop. */
 static inline const ACEPlan *ace_plan_sampled_lookup(ACEPlanCache *cache,
         const AVZNativeInstruction *instructions, unsigned count, uint32_t position,
-        ACEPlanTrial *trial) {
+        int candidate, ACEPlanTrial *trial) {
     *trial = (ACEPlanTrial){0};
     if (count < 2 || count > ACE_PLAN_LIMIT) return NULL;
     uint32_t sample = (uint32_t)cache->lookups * UINT32_C(0x9e3779b9);
     uint64_t start = sample < (3u << 24) ? ace_clock_ns() : 0;
-    const ACEPlan *plan = ace_plan_lookup_decoded(cache, instructions, count, position);
+    const ACEPlan *plan = NULL;
+    if (candidate) {
+        plan = ace_plan_lookup_decoded(cache, instructions, count, position);
+    } else {
+        /* A cached negative still participates in the sampling schedule. */
+        ++cache->lookups;
+        ++cache->negative_hint_hits;
+    }
     if (!start) return plan;
     if (sample < (1u << 24)) {
         uint64_t end = ace_clock_ns();

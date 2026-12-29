@@ -97,7 +97,13 @@ _Static_assert(offsetof(struct AVZGuestMemory, translation_epoch) -
     "code epoch must be isolated from translation writes");
 
 struct AVZNativeMemoryFastPath {
+    /* Group the fields read on every direct RAM hit ahead of the large TLBs. */
     uint8_t *ram;
+    AVZGuestMemory *guest_memory;
+    uint64_t observed_shared_translation_epoch;
+    uint64_t hot_translation_generation;
+    uint64_t translation_context_tags[4];
+    uint8_t detailed_statistics_enabled;
     uint64_t ram_base;
     uint64_t ram_size;
     AVZNativeBlockCache *block_cache;
@@ -117,14 +123,14 @@ struct AVZNativeMemoryFastPath {
     AVZNativeExceptionReturnCallback slow_exception_return;
     AVZNativeSynchronousExceptionCallback slow_synchronous_exception;
     AVZNativeWaitCallback slow_wait;
-    AVZNativeFastTLBEntry read_tlb[AVZ_FAST_TLB_ENTRY_COUNT];
-    AVZNativeFastTLBEntry write_tlb[AVZ_FAST_TLB_ENTRY_COUNT];
-    AVZNativeFastTLBEntry
-        instruction_tlb[AVZ_FAST_INSTRUCTION_TLB_ENTRY_COUNT];
     AVZNativeFastTLBEntry read_hot[AVZ_FAST_DATA_HOT_COUNT];
     AVZNativeFastTLBEntry write_hot[AVZ_FAST_DATA_HOT_COUNT];
     AVZNativeFastTLBEntry instruction_hot[AVZ_FAST_INSTRUCTION_HOT_COUNT];
     AVZNativeDirtyHotEntry dirty_hot[AVZ_FAST_DIRTY_HOT_COUNT];
+    AVZNativeFastTLBEntry read_tlb[AVZ_FAST_TLB_ENTRY_COUNT];
+    AVZNativeFastTLBEntry write_tlb[AVZ_FAST_TLB_ENTRY_COUNT];
+    AVZNativeFastTLBEntry
+        instruction_tlb[AVZ_FAST_INSTRUCTION_TLB_ENTRY_COUNT];
     uint8_t read_replacement[AVZ_FAST_TLB_SET_COUNT];
     uint8_t write_replacement[AVZ_FAST_TLB_SET_COUNT];
     uint8_t instruction_replacement[AVZ_FAST_INSTRUCTION_TLB_SET_COUNT];
@@ -134,22 +140,17 @@ struct AVZNativeMemoryFastPath {
     AVZNativeCounterClock counter_clock;
     uint64_t counter_refresh_instructions;
     AVZNativeStage1TranslationState translation_state;
-    uint64_t low_translation_context_tag;
-    uint64_t high_translation_context_tag;
     uint64_t low_translation_context_hash;
     uint64_t high_translation_context_hash;
     uint64_t translation_generation;
-    uint64_t hot_translation_generation;
     uint64_t tlbi_epoch;
     uint64_t asid_tlbi_epochs[65536];
     uint64_t va_asid_tlbi_epochs[AVZ_TLBI_VA_SLOT_COUNT];
     uint64_t va_all_tlbi_epochs[AVZ_TLBI_VA_SLOT_COUNT];
     uint64_t va_global_tlbi_epochs[AVZ_TLBI_VA_SLOT_COUNT];
-    uint64_t observed_shared_translation_epoch;
     uint16_t translation_asid;
     uint8_t native_translation_enabled;
     uint8_t translation_fault_pending;
-    uint8_t detailed_statistics_enabled;
     uint8_t direct_bulk_mapping_enabled;
     uint8_t exclusive_expected_valid;
     uint8_t exclusive_expected_width;
@@ -158,7 +159,6 @@ struct AVZNativeMemoryFastPath {
     uint64_t exclusive_expected_first;
     uint64_t exclusive_expected_second;
     AVZNativeMemoryFastPathStatistics statistics;
-    AVZGuestMemory *guest_memory;
     /* Owner-private reuse hint for instruction-hot promotion. Every hit still
      * proves page/context/generation. */
     uint8_t instruction_hot_last_hit;
@@ -206,6 +206,16 @@ static inline uint8_t avz_native_stage1_uses_ttbr1(
     return (uint8_t)(virtual_address >> 63);
 }
 
+/* Once TCR is fixed, only VA[63] and VA[55] can affect the TTBR selection.
+ * Callback translation uses tag zero in all four slots. The TLB key still
+ * includes the entire virtual page, including the top byte. */
+static inline uint64_t avz_fast_translation_context_tag(
+    const AVZNativeMemoryFastPath *fast_path, uint64_t virtual_address
+) {
+    unsigned slot = (unsigned)((virtual_address >> 63) | ((virtual_address >> 54) & 2u));
+    return fast_path->translation_context_tags[slot];
+}
+
 static inline int avz_native_fast_tlb_entry_is_current(
     AVZNativeMemoryFastPath *fast_path, AVZNativeFastTLBEntry *entry
 ) {
@@ -219,18 +229,21 @@ static inline int avz_native_fast_tlb_entry_is_current(
  * TLB entry proves that no slow-path behavior is required. Returning zero is
  * not a guest fault: it asks the caller to use avz_native_fast_memory_read(),
  * which handles misses, MMIO, observers, unaligned accesses, and faults.
+ * For loads and stores, contiguous_span is at most one guest page. Checking
+ * the entire transfer against it proves both page and RAM tail bounds.
  */
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
 #endif
-static inline int avz_native_fast_memory_try_read_hot(
+static inline int avz_native_fast_memory_try_read_hot_impl(
     AVZNativeMemoryFastPath *fast_path,
     uint64_t virtual_address,
     uint8_t width,
-    uint64_t *value
+    uint64_t *value,
+    uint64_t *second
 ) {
     if (fast_path == NULL || value == NULL || fast_path->ram == NULL ||
-        (width != 1 && width != 2 && width != 4 && width != 8)) {
+        (width != 4 && width != 8 && (second || (width != 1 && width != 2)))) {
         return 0;
     }
 
@@ -244,23 +257,17 @@ static inline int avz_native_fast_memory_try_read_hot(
 
     const uint64_t page_offset =
         virtual_address & (AVZ_FAST_PAGE_SIZE - 1u);
-    if (page_offset + width > AVZ_FAST_PAGE_SIZE)
-        return 0;
+    const size_t byte_count = second ? 2u * width : width;
 
     const uint64_t virtual_page = virtual_address >> AVZ_FAST_PAGE_SHIFT;
-    const uint64_t context_tag = fast_path->native_translation_enabled
-        ? (avz_native_stage1_uses_ttbr1(
-                &fast_path->translation_state, virtual_address)
-            ? fast_path->high_translation_context_tag
-            : fast_path->low_translation_context_tag)
-        : 0;
+    const uint64_t context_tag = avz_fast_translation_context_tag(fast_path, virtual_address);
     const size_t hot_index = (size_t)(
         (virtual_page ^ (context_tag >> AVZ_FAST_PAGE_SHIFT)) &
         (AVZ_FAST_DATA_HOT_COUNT - 1u));
     AVZNativeFastTLBEntry *entry = &fast_path->read_hot[hot_index];
     if (!entry->valid ||
         entry->generation != fast_path->hot_translation_generation ||
-        entry->contiguous_span < page_offset + width ||
+        entry->contiguous_span < page_offset + byte_count ||
         entry->virtual_page != virtual_page ||
         entry->context_tag != context_tag || entry->host_page == NULL) {
         return 0;
@@ -268,6 +275,8 @@ static inline int avz_native_fast_memory_try_read_hot(
 
     size_t page = entry->ram_page_index;
     if (page == UINT32_MAX) {
+        /* A biased mapping may place the elements in different RAM pages. */
+        if (second) return 0;
         if (entry->physical_page < fast_path->ram_base) return 0;
         const uint64_t ram_page_offset = entry->physical_page - fast_path->ram_base;
         if (ram_page_offset > fast_path->ram_size ||
@@ -302,12 +311,18 @@ static inline int avz_native_fast_memory_try_read_hot(
             return 0;
         *value = __atomic_load_n(
             (const uint32_t *)host_address, __ATOMIC_RELAXED);
+        if (second)
+            *second = __atomic_load_n(
+                (const uint32_t *)(host_address + 4), __ATOMIC_RELAXED);
         break;
     case 8:
         if ((host_value & 7u) != 0)
             return 0;
         *value = __atomic_load_n(
             (const uint64_t *)host_address, __ATOMIC_RELAXED);
+        if (second)
+            *second = __atomic_load_n(
+                (const uint64_t *)(host_address + 8), __ATOMIC_RELAXED);
         break;
     default:
         return 0;
@@ -315,9 +330,20 @@ static inline int avz_native_fast_memory_try_read_hot(
 
     if (fast_path->detailed_statistics_enabled) {
         fast_path->statistics.read_tlb_hits++;
-        fast_path->statistics.read_hits++;
+        fast_path->statistics.read_hits += second ? 2 : 1;
     }
     return 1;
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
+static inline int avz_native_fast_memory_try_read_hot(
+    AVZNativeMemoryFastPath *fast_path, uint64_t address, uint8_t width,
+    uint64_t *value
+) {
+    return avz_native_fast_memory_try_read_hot_impl(
+        fast_path, address, width, value, NULL);
 }
 
 /*
@@ -384,7 +410,7 @@ static inline int avz_native_fast_memory_try_write_hot_impl(
     uint64_t second
 ) {
     if (fast_path == NULL || fast_path->ram == NULL ||
-        (width != 1 && width != 2 && width != 4 && width != 8)) {
+        (width != 4 && width != 8 && (pair || (width != 1 && width != 2)))) {
         return 0;
     }
 
@@ -399,16 +425,9 @@ static inline int avz_native_fast_memory_try_write_hot_impl(
     const uint64_t page_offset =
         virtual_address & (AVZ_FAST_PAGE_SIZE - 1u);
     const size_t byte_count = pair ? 2u * width : width;
-    if (page_offset + byte_count > AVZ_FAST_PAGE_SIZE)
-        return 0;
 
     const uint64_t virtual_page = virtual_address >> AVZ_FAST_PAGE_SHIFT;
-    const uint64_t context_tag = fast_path->native_translation_enabled
-        ? (avz_native_stage1_uses_ttbr1(
-                &fast_path->translation_state, virtual_address)
-            ? fast_path->high_translation_context_tag
-            : fast_path->low_translation_context_tag)
-        : 0;
+    const uint64_t context_tag = avz_fast_translation_context_tag(fast_path, virtual_address);
     const size_t hot_index = (size_t)(
         (virtual_page ^ (context_tag >> AVZ_FAST_PAGE_SHIFT)) &
         (AVZ_FAST_DATA_HOT_COUNT - 1u));
@@ -423,6 +442,7 @@ static inline int avz_native_fast_memory_try_write_hot_impl(
 
     size_t page = entry->ram_page_index;
     if (page == UINT32_MAX) {
+        if (pair) return 0;
         if (entry->physical_page < fast_path->ram_base) return 0;
         const uint64_t ram_page_offset = entry->physical_page - fast_path->ram_base;
         if (ram_page_offset > fast_path->ram_size ||

@@ -54,6 +54,7 @@ struct AVZNativeDecodedBlock {
     uint8_t chain_barrier;
     uint8_t requires_host_checkpoint;
     uint8_t code_page_count;
+    uint8_t ace_candidate;
     uint64_t physical_code_pages[AVZ_NATIVE_BLOCK_MAX_CODE_PAGES];
     const uint8_t *host_code_pages[AVZ_NATIVE_BLOCK_MAX_CODE_PAGES];
     const uint64_t
@@ -122,6 +123,8 @@ static void avz_classify_block_semantics(AVZNativeDecodedBlock *block) {
     if (block == NULL) {
         return;
     }
+    block->ace_candidate = (uint8_t)avz_native_classify_ace_candidate(
+        block->instructions, block->instruction_count);
     for (size_t index = 0; index < block->instruction_count; index++) {
         block->semantic_candidates[index] =
             avz_native_classify_semantic_candidate(
@@ -1617,6 +1620,10 @@ const AVZNativeInstruction *avz_native_decoded_block_instructions(
     const AVZNativeDecodedBlock *block
 ) {
     return block == NULL ? NULL : block->instructions;
+}
+
+int avz_native_decoded_block_ace_candidate(const AVZNativeDecodedBlock *block) {
+    return block->ace_candidate;
 }
 
 const uint8_t *avz_native_decoded_block_semantic_candidates(
