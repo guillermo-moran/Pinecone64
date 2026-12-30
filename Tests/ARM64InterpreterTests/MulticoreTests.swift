@@ -79,6 +79,33 @@ final class MulticoreTests: XCTestCase {
         XCTAssertEqual(try m.readMemory(at: 4096, count: 1), [42])
     }
 
+    func testWarmObservedStoresRespectExclusiveGranules() throws {
+        let machine = try ARM64Machine(coreCount: 2, memorySize: 8192)
+        // Core 0 reserves [x1]. Core 1 executes STRB, STRH, STR W or STR X.
+        try machine.load([0xc85f_7c20, 0xc802_7c23, 0x3900_0023, 0x7900_0023,
+                          0xb900_0023, 0xf900_0023])
+        for (index, width) in [1, 2, 4, 8].enumerated() {
+            for conflicts in [false, true] {
+                var reader = CPUState()
+                reader.x[1] = 4096
+                reader.x[3] = 42
+                var writer = CPUState(pc: UInt64(8 + 4 * index))
+                writer.x[1] = UInt64(4096 + (conflicts ? 16 - width : 256))
+                writer.x[3] = UInt64.max
+                try machine.setState(writer, for: 1)
+                _ = try machine.step(core: 1) // warm page before the reservation
+                try machine.setState(reader, for: 0)
+                _ = try machine.step(core: 0)
+                try machine.setState(writer, for: 1)
+                _ = try machine.step(core: 1)
+                _ = try machine.step(core: 0)
+                XCTAssertEqual(try machine.state(for: 0).x[2], conflicts ? 1 : 0)
+                XCTAssertEqual(try machine.readMemory(at: writer.x[1], count: width),
+                               Array(repeating: 0xff, count: width))
+            }
+        }
+    }
+
     func testFourCoresContendForOneCounter() throws {
         let m = try ARM64Machine(coreCount: 4, memorySize: 8192)
         try m.load([

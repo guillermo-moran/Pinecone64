@@ -68,4 +68,38 @@ final class HotPairMemoryTests: XCTestCase {
             XCTAssertGreaterThan(avz_guest_memory_code_mutation_epoch(memory), epoch)
         }
     }
+
+    func testObservedPairCommitsOnceAndInvalidatesSecondGranule() throws {
+        try withMemory { memory, path, _ in
+            // Warm the writable page before any observations. The second
+            // element starts a different 16-byte exclusive granule.
+            XCTAssertEqual(avz_native_fast_memory_write_pair(path, 8, 8, 1, 2), 1)
+            var value: UInt64 = 0, generation: UInt64 = 0
+            XCTAssertEqual(avz_native_fast_memory_exclusive_read(path, 16, 8, &value, &generation), 1)
+            XCTAssertEqual(value, 2)
+            let before = avz_guest_memory_advance_dirty_epoch(memory)
+            // Even a same-value store breaks the reservation.
+            XCTAssertEqual(avz_native_fast_memory_write_pair(path, 8, 8, 3, 2), 1)
+            XCTAssertEqual(avz_native_fast_memory_exclusive_write(path, 16, 8, 99, generation), 0)
+            let after = avz_guest_memory_advance_dirty_epoch(memory)
+            var range = AVZGuestDirtyRange()
+            XCTAssertEqual(avz_guest_memory_dirty_ranges(memory, 0, 8192, before, after, &range, 1), 1)
+            XCTAssertEqual(range.offset, 0)
+            XCTAssertEqual(range.length, 4096)
+
+            // The same cached mapping can gain host observers and become code.
+            XCTAssertEqual(avz_guest_memory_register_host_range(memory, 0, 32), 1)
+            avz_guest_memory_mark_code_page(memory, 0, 0)
+            let epoch = avz_guest_memory_code_mutation_epoch(memory)
+            let stats = avz_native_memory_fast_path_statistics(OpaquePointer(path))
+            XCTAssertEqual(avz_native_fast_memory_write_pair(path, 8, 8, 5, 6), 1)
+            let next = avz_native_memory_fast_path_statistics(OpaquePointer(path))
+            XCTAssertEqual(next.write_tlb_hits, stats.write_tlb_hits + 1)
+            XCTAssertEqual(next.write_hits, stats.write_hits + 2)
+            XCTAssertGreaterThan(avz_guest_memory_code_mutation_epoch(memory), epoch)
+            var second: UInt64 = 0
+            XCTAssertEqual(avz_native_fast_memory_read_pair(path, 8, 8, &value, &second), 1)
+            XCTAssertEqual([value, second], [5, 6])
+        }
+    }
 }

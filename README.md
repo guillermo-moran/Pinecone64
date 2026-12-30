@@ -425,9 +425,20 @@ boundaries and validation metadata alongside the sequence. This lets the
 dispatcher continue across predicted edges without returning to the outer
 block lookup on each branch.
 
-The actual guest PC controls execution. A different branch destination exits
-the expected path. Changed code, a stale serial, a checkpoint or a limited
-budget can also shorten the run.
+The actual guest PC controls execution. When a branch leaves the expected
+path, the source trace can remember up to four alternate traces, indexed
+by exit position and destination PC. A later visit checks the selected
+trace's full key, cache ownership and code epochs before reuse. A failed
+check returns to ordinary lookup. Changed code, a stale serial, a checkpoint
+or a limited budget can shorten the run.
+
+An indirect branch can reach many small blocks that all jump back to the
+same dispatcher. The engine learns each return edge even when the dispatcher
+already has a trace. This lets a target execute together with the dispatcher
+on its next visit. The C accessor
+`avz_native_execution_context_alternate_trace_hits` counts successful
+alternate lookups over the lifetime of the execution context. Each is also
+included in `superblock_hits` and excluded from `superblock_front_hits`.
 
 ### 5. Recognize common operations
 
@@ -439,6 +450,23 @@ instruction shape, operand relationships, memory conditions and remaining
 budget before taking over. When a condition fails, ordinary execution remains
 available. The recognizers inspect instruction patterns, so the guest does
 not need to provide host symbols or use a particular loader.
+
+### Linux zero fills
+
+The cached native interpreter recognizes the Linux `DC ZVA`, `ADD`, `SUBS`,
+`B.GE` loop across the system-instruction boundary. A host that implements
+`DC ZVA` as a plain RAM zero fill can opt in by calling
+`avz_native_memory_fast_path_set_dc_zva(path, dczid_el0)` when it installs
+the guest's architectural state. Refresh this setting if permissions or
+`DCZID_EL0` change. Pass `0x10` to disable it. The default is off.
+
+Batching requires the exact instruction sequence on one code page, a stride
+matching the configured line size and a warm write translation to unobserved
+RAM without code. A batch stays within one data page and respects instruction,
+block, checkpoint, sampling and interrupt limits. Each iteration still counts
+as four instructions and two blocks. Mapped hosts handle the last line through
+the original callback so the next slice starts at the same PC. The direct
+decoded-block API keeps its existing four-instruction fill callback.
 
 ## Adaptive compressed execution
 
@@ -502,6 +530,11 @@ samples per path, a fused mean more than 5% slower than the scalar mean
 triggers demotion. A separate check evaluates dispatch reduction over
 32 observations, which helps when small budgets repeatedly split tokens.
 
+The fast-memory interpreter also compares the [two trace executors](ACE.md#selecting-the-trace-executor).
+Traces without token candidates take the scalar loop. Other traces periodically
+run each executor on separate guest visits, comparing only matching work and
+exit PCs. Each trace retains its own preference until reassessment or eviction.
+
 The native API also supports [plan persistence](Sources/ARM64VizNative/ace/ace_plan_store.h).
 Records contain a dictionary fingerprint, instruction words and token IDs.
 Loading reconstructs operands instead of restoring host pointers. The Swift
@@ -553,6 +586,12 @@ A faulting vector transfer must preserve its destination and base writeback
 state. Exclusive and atomic read-modify-write operations require natural
 alignment.
 
+Aligned stores and store pairs can reuse a hot write translation on an
+observed RAM page. Host observers and bulk readers still require the page
+lock. If only exclusive reservations are present, the store checks all
+overlapping 16-byte granules before deciding whether to lock. Dirty tracking,
+reservation invalidation and code invalidation still run after the write.
+
 ### Why writing code is safe to retry
 
 A cached block knows the physical pages from which it was decoded. The
@@ -599,7 +638,7 @@ gives each indexed set four candidate slots.
 | Block front table | 8,192 entries | Shortcut to a candidate block slot |
 | Physical page index | 16,384 buckets | Find cached blocks affected by a write |
 | Direct and recent links | 8,192 entries each, 4 ways | Find observed targets and build longer paths |
-| Superblocks | 1,024 entries, 4 ways, plus 256 front entries | Reuse multi-block execution paths |
+| Superblocks | 1,024 entries, 4 ways, 256 front entries and 4 alternate pointers per trace | Reuse multi-block paths and frequent branch exits |
 | Fetch, read and write TLBs | 4,096 sets × 4 ways **per table** | Cache translations independently by access type |
 | Translation front tables | 16 fetch entries, 1,024 read entries and 1,024 write entries | Serve frequently reused pages |
 | ACE plan cache | 512 entries, 4 ways | Retain selected execution plans |
@@ -670,12 +709,34 @@ more work. It also lets the engine follow more edges without breaking the
 chain. This comparison measures those effects together. It cannot isolate
 the contribution of ACE, the block cache or any individual optimization.
 
-Each workload uses 8 KiB of guest RAM and warms up for 8,192 loop iterations.
+Each of these five workloads uses 8 KiB of guest RAM and warms up for 8,192 loop iterations.
 The client times seven samples with a monotonic clock and reports the median.
 It checks the retirement count and stop reason on every call, then checks PC
 and X0 after each sample. The RAM loop repeatedly accesses one address.
 These small, warm loops favor cache reuse. Cold startup, large working sets,
 frequent traps and self-modifying code can behave quite differently.
+
+The [nine native workloads](examples/InterpreterBenchmark/Sources/InterpreterBenchmark/TraceBenchmarks.swift)
+use 16 KiB of flat RAM, warm up for 2,048 iterations and run seven samples
+of about two million guest instructions. They cover a 64-block ring, a mixed
+ACE trace, alternating exits, 64 indirect targets, stores on and near a
+reserved granule, observed and ordinary store pairs, and a page-sized
+`DC ZVA` loop. The client checks guest
+state and path usage. It reports counters summed across the timed samples,
+including scalar and ACE trace dispatches, alternate hits and fast-path steps.
+The zero-fill case reports fill calls because one batch can span many blocks.
+
+To check for regressions, record a baseline on the same machine and compare
+it with a later build using a percentage tolerance. For example, this allows
+10% more time per instruction on each workload.
+
+```sh
+swift run --package-path examples/InterpreterBenchmark -c release InterpreterBenchmark --json > /tmp/pinecone-baseline.json
+swift run --package-path examples/InterpreterBenchmark -c release InterpreterBenchmark --compare /tmp/pinecone-baseline.json 10
+```
+
+Comparison exits with status 1 if any workload exceeds the tolerance.
+Repeat noisy measurements on an idle machine before drawing conclusions.
 
 ### Tuning an embedding
 

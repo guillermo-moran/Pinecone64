@@ -8951,7 +8951,7 @@ typedef struct {
     uint64_t serial;
     uint64_t reset_epoch;
     AVZNativeBlockKey key;
-    const AVZNativeSuperblock *superblock;
+    AVZNativeSuperblock *superblock;
 } AVZNativeExecutionSpan;
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -11771,6 +11771,16 @@ typedef struct {
     uint64_t entry_hits;
 } AVZNativeResidentDispatch;
 
+/* Local to one immutable trace. An arm executes a real guest visit exactly
+ * once. The pending sample identifies its complete prefix by block and exit. */
+typedef struct {
+    uint64_t exit_pc;
+    uint32_t elapsed_ns;
+    uint32_t negative_mask;
+    uint8_t blocks, pairs, wins, cooldown;
+    uint8_t warmup, has_candidate, prefer_ace, ace_first;
+} AVZACETracePolicy;
+
 struct AVZNativeSuperblock {
     /* Keep the front-cache proof together. The per-block and page arrays are
      * only needed once we commit to a trace or have to revalidate it. */
@@ -11788,12 +11798,16 @@ struct AVZNativeSuperblock {
     uint8_t miss_block;
     uint8_t miss_count;
     uint64_t miss_pc;
+    /* Non-owning hints name stable slots in this context. The target slot
+     * may have been replaced, so validate the actual key on every jump. */
+    AVZNativeSuperblock *alternate[4];
     AVZNativeInstruction *instructions;
     uint64_t *instruction_pcs;
     uint8_t *semantic_hints;
     uint8_t *semantic_candidates;
     AVZNativeCompactOp *compact_ops;
     uint32_t ace_trace_first;
+    AVZACETracePolicy ace_policy;
     /* Zero skips planning. Repeated copies of one block share a hint. */
     uint8_t ace_hint_index[AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS];
     uint8_t validation_count;
@@ -11906,6 +11920,7 @@ struct AVZNativeExecutionContext {
     ACEPlanCache *ace_cache;
     AVZACEProfileRow *ace_profile;
     AVZNativeACEStatistics ace_stats;
+    AVZNativeACETraceStatistics ace_trace_stats;
     AVZNativeDirectLink direct_links[AVZ_NATIVE_DIRECT_LINK_COUNT];
     AVZNativeDirectLink recent_links[AVZ_NATIVE_RECENT_LINK_COUNT];
     AVZNativeSuperblock superblocks[AVZ_NATIVE_SUPERBLOCK_COUNT];
@@ -11917,6 +11932,7 @@ struct AVZNativeExecutionContext {
     uint8_t superblock_next_victim[AVZ_NATIVE_SUPERBLOCK_SET_COUNT];
     AVZNativeBlockKey superblock_context_key;
     uint64_t superblock_context_hash;
+    uint64_t alternate_trace_hits;
     uint64_t direct_link_clock;
     uint64_t hot_pc_sample_clock;
     AVZNativeHotPC hot_pcs[
@@ -12103,6 +12119,69 @@ static AVZNativeDirectLink *avz_compact_checkpoint_edge(
 
 #include "ARM64VizHotStream.inc"
 
+/* The per-plan scalar reference still pays for the general dispatcher.
+ * Compare actual trace executors here, outside both instruction loops.
+ * Budget cuts may use the current preference but never train it. */
+static inline int avz_ace_choose_trace(AVZNativeSuperblock *trace,
+        size_t block_limit, uint64_t step_limit, uint64_t *start) {
+    AVZACETracePolicy *policy = &trace->ace_policy;
+    if (!policy->has_candidate) return 0;
+    if (policy->warmup < 4) {
+        ++policy->warmup;
+        return 1; /* Give repeating blocks a chance to admit their plans. */
+    }
+    if (block_limit != trace->count || step_limit < trace->instruction_count)
+        return policy->prefer_ace;
+    if (policy->cooldown) {
+        --policy->cooldown;
+        return policy->prefer_ace;
+    }
+    if (!policy->elapsed_ns) policy->ace_first ^= 1;
+    *start = ace_clock_ns();
+    return policy->elapsed_ns ? !policy->ace_first : policy->ace_first;
+}
+
+/* Alternate which executor leads a pair. Comparisons use the same retired
+ * prefix and actual exit PC. Skip partial instructions, invalidations,
+ * semantic batches with a different step count, faults and host pauses. */
+static void avz_ace_observe_trace(AVZNativeSuperblock *trace,
+        AVZNativeACETraceStatistics *stats, uint64_t start, uint64_t pc,
+        const AVZNativeBlockResult *result) {
+    uint64_t ns = ace_clock_ns() - start;
+    AVZACETracePolicy *policy = &trace->ace_policy;
+    size_t blocks = result->mapped_blocks;
+    if (!trace->valid || !ns || ns > UINT64_C(1000000) ||
+        !blocks || blocks > trace->count ||
+        result->steps != trace->block_offsets[blocks] ||
+        (result->status != AVZ_NATIVE_STATUS_OUTSIDE_BLOCK &&
+         !(result->status == AVZ_NATIVE_STATUS_MAX_STEPS && blocks == trace->count))) {
+        policy->elapsed_ns = 0;
+        policy->cooldown = 15;
+        return;
+    }
+    if (!policy->elapsed_ns) {
+        policy->elapsed_ns = (uint32_t)ns;
+        policy->blocks = (uint8_t)blocks;
+        policy->exit_pc = pc;
+        return;
+    }
+    uint64_t first = policy->elapsed_ns;
+    policy->elapsed_ns = 0;
+    policy->cooldown = 15;
+    if (policy->blocks != blocks || policy->exit_pc != pc) return;
+    ++stats->matched_pairs;
+    uint64_t ace_ns = policy->ace_first ? first : ns;
+    uint64_t scalar_ns = policy->ace_first ? ns : first;
+    policy->wins += ace_ns * 100 <= scalar_ns * 95;
+    if (++policy->pairs == 5) {
+        policy->prefer_ace = policy->wins >= 4;
+        if (policy->prefer_ace) ++stats->ace_selections;
+        else ++stats->scalar_selections;
+        policy->wins = policy->pairs = 0;
+        policy->cooldown = 127;
+    }
+}
+
 static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_span_selected(
     const AVZNativeInstruction *restrict instructions,
     size_t instruction_count,
@@ -12151,9 +12230,21 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_spa
         ACEPlanCache *trace_cache = native_context && execution_span &&
             execution_span->superblock && instruction_pcs && block_offsets &&
             first_block < fused_block_count ? native_context->ace_cache : NULL;
+        uint64_t trace_start = 0;
+        AVZNativeSuperblock *trace = trace_cache && uses_fast_memory_context &&
+            !checkpoint_backedges && semantic_candidates && !first_block && !first_index
+            ? execution_span->superblock : NULL;
+        if (trace) {
+            if (avz_ace_choose_trace(trace, fused_block_count, max_steps, &trace_start))
+                ++native_context->ace_trace_stats.ace_dispatches;
+            else {
+                ++native_context->ace_trace_stats.scalar_dispatches;
+                trace_cache = NULL;
+            }
+        }
         if (instruction_pcs && block_offsets && semantic_candidates &&
             !checkpoint_backedges && !trace_cache && !ace_plan && !loop_candidate) {
-            return avz_native_execute_span_loop(
+            AVZNativeBlockResult execution = avz_native_execute_span_loop(
                 instructions, instruction_count, base_pc, max_steps, cpu_state,
                 read_memory, write_memory, can_access_memory, fill_memory,
                 read_system_register, write_system_register, execute_system_instruction,
@@ -12162,6 +12253,18 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_spa
                 first_block, first_index, fused_block_count, block_cache, code_mutation_epoch,
                 shared_code_mutation_epoch, uses_fast_memory_context, execution_span,
                 0, NULL, 0, NULL, NULL);
+            if (trace) {
+                /* Batch cold negatives over the actual prefix, including a
+                 * partial last block. Skipped candidates never warm a plan. */
+                uint32_t prefix = (uint32_t)((UINT64_C(1) << execution.mapped_blocks) - 1);
+                unsigned negatives = __builtin_popcount(trace->ace_policy.negative_mask & prefix);
+                native_context->ace_stats.block_visits += execution.mapped_blocks;
+                native_context->ace_cache->lookups += negatives;
+                native_context->ace_cache->negative_hint_hits += negatives;
+                if (trace_start) avz_ace_observe_trace(trace, &native_context->ace_trace_stats,
+                    trace_start, cpu_state->pc, &execution);
+            }
+            return execution;
         }
         uint64_t prior_fused = ace_plan ? native_context->ace_stats.fused_steps : 0;
         uint64_t prior_tokens = ace_plan ? native_context->ace_stats.token_dispatches : 0;
@@ -12175,6 +12278,8 @@ static AVZNativeBlockResult avz_native_run_threaded_decoded_block_cpu_mapped_spa
             shared_code_mutation_epoch, uses_fast_memory_context, execution_span,
             checkpoint_backedges, ace_plan, loop_candidate,
             native_context ? &native_context->ace_stats : NULL, trace_cache);
+        if (trace_start) avz_ace_observe_trace(trace, &native_context->ace_trace_stats,
+            trace_start, cpu_state->pc, &execution);
         if (ace_plan) {
             uint64_t fused = native_context->ace_stats.fused_steps - prior_fused;
             uint64_t tokens = native_context->ace_stats.token_dispatches - prior_tokens;
@@ -12912,6 +13017,12 @@ AVZNativeACEStatistics avz_native_execution_context_ace_statistics(const AVZNati
     return stats;
 }
 
+AVZNativeACETraceStatistics avz_native_execution_context_ace_trace_statistics(
+    const AVZNativeExecutionContext *ctx
+) {
+    return ctx ? ctx->ace_trace_stats : (AVZNativeACETraceStatistics){0};
+}
+
 AVZNativeExecutionContext *avz_native_execution_context_create_full_system(void) {
     AVZNativeExecutionContext *ctx = avz_native_execution_context_create();
     if (!ctx) return NULL;
@@ -13156,6 +13267,12 @@ void avz_native_execution_context_store_with_exclusive_generation(
     }
 }
 
+uint64_t avz_native_execution_context_alternate_trace_hits(
+    const AVZNativeExecutionContext *context
+) {
+    return context ? context->alternate_trace_hits : 0;
+}
+
 uint64_t avz_native_execution_context_pc(
     const AVZNativeExecutionContext *context
 ) {
@@ -13345,7 +13462,7 @@ static int avz_native_revalidate_execution_span(
     uint64_t code = avz_native_block_cache_code_mutation_epoch(cache);
     uint64_t shared = avz_native_block_cache_shared_code_mutation_epoch(cache);
     if (reset != span->reset_epoch) return 0;
-    AVZNativeSuperblock *trace = (AVZNativeSuperblock *)span->superblock;
+    AVZNativeSuperblock *trace = span->superblock;
     int valid;
     if (trace != NULL) {
         valid = avz_native_validate_superblock(trace, cache, &span->key,
@@ -13464,25 +13581,42 @@ static AVZNativeSuperblock *avz_native_select_superblock_slot(
     return &context->superblocks[base + way];
 }
 
-/* A reset advances the code epoch, so the original reset epoch suffices
- * for a front hit with matching live code epochs. Entries whose proof
- * relies on decoder residency also need the decoder mutation epoch. */
+/* Front entries and alternate successors share exactly the same proof.
+ * Both point to trace slots that own copies of their decoded instructions.
+ * Entries relying on decoder residency must use the slow validation path. */
+static inline int avz_native_trace_hint_is_current(
+    const AVZNativeSuperblock *trace, const AVZNativeBlockCache *cache,
+    const AVZNativeBlockKey *key, uint64_t reset_epoch,
+    uint64_t code_epoch, uint64_t shared_epoch
+) {
+    return trace && trace->key.pc == key->pc && trace->valid &&
+        !trace->requires_cache_residency && trace->cache == cache &&
+        trace->reset_epoch == reset_epoch &&
+        trace->code_mutation_epoch == code_epoch &&
+        trace->shared_code_mutation_epoch == shared_epoch &&
+        avz_native_block_keys_match(&trace->key, key);
+}
+
 static inline AVZNativeSuperblock *avz_native_find_superblock(
     AVZNativeExecutionContext *context, AVZNativeBlockCache *cache,
     const AVZNativeBlockKey *key, int *front_hit, uint64_t reset_epoch,
-    uint64_t code_epoch, uint64_t shared_epoch
+    uint64_t code_epoch, uint64_t shared_epoch, AVZNativeSuperblock **alternate
 ) {
+    if (alternate && avz_native_trace_hint_is_current(*alternate, cache, key,
+            reset_epoch, code_epoch, shared_epoch)) {
+        context->alternate_trace_hits++;
+        return *alternate;
+    }
     const size_t index = avz_native_superblock_front_index(context, key);
     AVZNativeSuperblock *front = context->superblock_front[index];
-    if (front && front->key.pc == key->pc && front->valid && !front->requires_cache_residency &&
-        front->cache == cache && front->reset_epoch == reset_epoch &&
-        front->code_mutation_epoch == code_epoch &&
-        front->shared_code_mutation_epoch == shared_epoch &&
-        avz_native_block_keys_match(&front->key, key)) {
+    if (avz_native_trace_hint_is_current(front, cache, key, reset_epoch,
+            code_epoch, shared_epoch)) {
         *front_hit = 1;
-        return front;
+    } else {
+        front = avz_native_find_superblock_slow(context, cache, key, front_hit, index);
     }
-    return avz_native_find_superblock_slow(context, cache, key, front_hit, index);
+    if (alternate && front) *alternate = front;
+    return front;
 }
 
 /* Each composition receives fresh positions, even if the trace slot or its
@@ -13805,16 +13939,24 @@ static AVZNativeSuperblock *avz_native_compose_superblock(
             avz_native_decoded_block_serial_token(cache, blocks[slot]);
     }
     composed->ace_trace_first = hint_count ? avz_ace_reserve_positions(context, hint_count) : 0;
+    /* Position wrap can clear ace_trace_first without removing candidates.
+     * Keep this decision separate from the hint namespace. */
+    _Static_assert(AVZ_NATIVE_SUPERBLOCK_MAX_BLOCKS <= 32, "negative lookup mask capacity");
+    composed->ace_policy = (AVZACETracePolicy){.has_candidate = hint_count != 0};
     for (size_t slot = 0; slot < code_page_count; slot++) {
         composed->code_page_generation_tokens[slot] =
             code_page_generation_tokens[slot];
         composed->code_page_generations[slot] =
             code_page_generations[slot];
     }
-    for (size_t slot = 0; slot <= block_count; slot++) {
+    for (size_t slot = 0; slot < block_count; slot++) {
         composed->block_offsets[slot] = block_offsets[slot];
+        if (!composed->ace_hint_index[slot] && block_offsets[slot + 1] - block_offsets[slot] >= 2)
+            composed->ace_policy.negative_mask |= UINT32_C(1) << slot;
     }
+    composed->block_offsets[block_count] = block_offsets[block_count];
     composed->miss_count = 0;
+    memset(composed->alternate, 0, sizeof(composed->alternate));
     context->superblock_pcs[composed - context->superblocks] = key_template->pc;
     composed->valid = 1;
     context->superblock_front[
@@ -13970,38 +14112,139 @@ AVZNativeChainResult avz_native_execution_context_run_cached_chain(
 }
 
 
-/* A composed trace predicts the same successor on every visit. Only retire a
- * prediction after a sustained run of identical, early branch exits. A budget
- * stop, fault, or partial block gives no evidence of a different successor. */
-static inline int avz_native_retrain_superblock(
+/* Keep an alternate trace on a complete side exit. A budget stop, fault, or
+ * partial block gives no evidence of a different successor. The next dispatch
+ * still checks the full execution key, budgets, interrupts and code epochs. */
+static inline AVZNativeSuperblock **avz_native_trace_exit(
     AVZNativeSuperblock *trace, const AVZNativeBlockResult *result,
-    size_t blocks, size_t limit, uint64_t next_pc
+    size_t blocks, size_t limit, uint64_t next_pc, int *retrain_successor
 ) {
     enum { early_blocks = 6, matching_exits = 24 };
-    if (!blocks || blocks > early_blocks || blocks >= limit ||
+    if (!blocks || blocks >= limit ||
         result->status != AVZ_NATIVE_STATUS_OUTSIDE_BLOCK ||
         result->steps != trace->block_offsets[blocks] ||
         next_pc == trace->instruction_pcs[trace->block_offsets[blocks]]) {
         trace->miss_count = 0;
-        return 0;
+        return NULL;
+    }
+    /* Mix the exit position with the resolved destination. Fold in higher PC
+     * bits to separate indirect targets aligned to 16 bytes or a page. */
+    size_t index = blocks ^ (next_pc >> 2) ^ (next_pc >> 4) ^ (next_pc >> 12);
+    AVZNativeSuperblock **alternate = &trace->alternate[index & 3u];
+    if (blocks > early_blocks) {
+        trace->miss_count = 0;
+        return alternate;
     }
     if (!trace->miss_count || trace->miss_block != blocks ||
         trace->miss_pc != next_pc) {
         trace->miss_block = (uint8_t)blocks;
         trace->miss_pc = next_pc;
         trace->miss_count = 1;
-        return 0;
+        return alternate;
     }
-    if (++trace->miss_count < matching_exits) return 0;
+    if (++trace->miss_count < matching_exits) return alternate;
     trace->miss_count = 0;
+    /* A shared indirect branch can have a different successor for every
+     * incoming trace. Rebuilding from the branch's global most recent target
+     * repeatedly loses that history. Keep a working local continuation. */
+    if (blocks > 1 && *alternate && (*alternate)->valid &&
+        (*alternate)->key.pc == next_pc &&
+        trace->instructions[result->steps - 1].kind == AVZ_NATIVE_OP_REGISTER_BRANCH)
+        return alternate;
     /* Composition repeats the first edge of a cycle. Changing a later
      * occurrence of the same source would break its correct prefix. */
     const size_t source = blocks - 1;
     for (size_t i = 0; i < source; ++i) {
-        if (trace->blocks[i] == trace->blocks[source]) return 0;
+        if (trace->blocks[i] == trace->blocks[source]) return alternate;
     }
     trace->valid = 0;
-    return 1;
+    *retrain_successor = 1;
+    return NULL;
+}
+
+/* Linux memset splits at the system-instruction barrier. Match the adjacent
+ * ADD / SUBS / B.GE without widening the cached DC ZVA block or speculatively
+ * fetching another page. A failed proof leaves both CPU and RAM untouched. */
+static unsigned try_execute_cached_dc_zva_loop(
+    const AVZNativeExecutionSpan *span, AVZNativeMemoryFastPath *path,
+    AVZNativeExecutionContext *context, uint64_t step_limit, uint64_t block_limit,
+    uint64_t checkpoint_limit, uint64_t code_epoch, uint64_t shared_epoch
+) {
+    AVZNativeCPU *cpu = &context->cpu;
+    if (!path || !path->dc_zva_bytes || path->block_cache != span->cache ||
+        (!path->flat_ram && !path->slow_execute_system_instruction) ||
+        cpu->pc != span->key.pc || !avz_native_serial_token_matches(
+            span->serial_token, span->serial)) return 0;
+    const uint32_t *words = avz_native_dc_zva_loop_words(span->cache, span->block);
+    if (!words) return 0;
+
+    const uint32_t zero = __atomic_load_n(words, __ATOMIC_ACQUIRE);
+    const uint32_t add = __atomic_load_n(words + 1, __ATOMIC_ACQUIRE);
+    const uint32_t sub = __atomic_load_n(words + 2, __ATOMIC_ACQUIRE);
+    const uint32_t branch = __atomic_load_n(words + 3, __ATOMIC_ACQUIRE);
+    const unsigned address = zero & 31u, stride = (add >> 16) & 31u, count = sub & 31u;
+    if (zero != avz_native_decoded_block_instructions(span->block)[0].raw ||
+        add != (UINT32_C(0x8b000000) | (stride << 16) | (address << 5) | address) ||
+        sub != (UINT32_C(0xeb000000) | (stride << 16) | (count << 5) | count) ||
+        branch != UINT32_C(0x54ffffaa) || address == 31 || stride == 31 || count == 31 ||
+        address == stride || address == count || stride == count) return 0;
+
+    const uint64_t line = path->dc_zva_bytes, start = cpu->x[address];
+    if (cpu->x[stride] != line || (start & (line - 1))) return 0;
+    /* Each iteration consumes the system instruction and a three-word block.
+     * A negative starting count still executes the first subtraction. */
+    const uint64_t initial = cpu->x[count];
+    uint64_t iterations = initial >> 63 ? 1 : initial / line + 1;
+    /* A mapped host resumes at the arithmetic suffix after the final DC
+     * checkpoint. Keep that boundary so the next timer-limited slice starts
+     * at the same guest instruction as it does during scalar execution. */
+    if (!path->flat_ram) --iterations;
+    const uint64_t page_limit = (AVZ_FAST_PAGE_SIZE - (start & (AVZ_FAST_PAGE_SIZE - 1u))) / line;
+    if (iterations > page_limit) iterations = page_limit;
+    if (iterations > step_limit / 4) iterations = step_limit / 4;
+    if (iterations > block_limit / 2) iterations = block_limit / 2;
+    if (iterations > checkpoint_limit / 2) iterations = checkpoint_limit / 2;
+    if (context->hot_pc_profiling_enabled) {
+        /* Leave the sampled block to the ordinary profiler, including the
+         * three-word suffix when the sample lands there. */
+        const uint64_t mask = AVZ_NATIVE_HOT_PC_SAMPLE_INTERVAL - 1;
+        const uint64_t before_sample = mask - (context->hot_pc_sample_clock & mask);
+        if (iterations > before_sample / 2) iterations = before_sample / 2;
+    }
+    if (!iterations) return 0;
+
+    /* Do not advance past an unmasked interrupt or a shared clock poll. */
+    if (!(cpu->pstate & 0x80u)) {
+        const AVZNativeArchitecturalState *state = &path->architectural_state;
+        uint64_t ticks = state->counter_ticks;
+        if (path->counter_clock.frequency) {
+            const uint64_t elapsed = path->counter_refresh_instructions;
+            if (elapsed >= AVZ_FAST_COUNTER_POLL_INTERVAL) return 0;
+            const uint64_t until_poll = (AVZ_FAST_COUNTER_POLL_INTERVAL - elapsed) / 4;
+            if (!until_poll) return 0;
+            if (iterations > until_poll) iterations = until_poll;
+        } else {
+            const uint64_t steps = iterations * 4;
+            if (state->timer_cycles_per_instruction > (UINT64_MAX - ticks) / steps) return 0;
+            ticks += steps * state->timer_cycles_per_instruction;
+        }
+        if (state->pending_irq ||
+            ((state->cntp_ctl_el0 & 3u) == 1 && state->cntp_cval_el0 <= ticks) ||
+            ((state->cntv_ctl_el0 & 3u) == 1 && state->cntv_cval_el0 <= ticks)) return 0;
+    }
+
+    const size_t bytes = (size_t)(iterations * line);
+    if (!avz_native_code_span_is_current(
+            avz_native_block_cache_code_mutation_epoch_token(span->cache), code_epoch,
+            avz_native_block_cache_shared_code_mutation_epoch_token(span->cache), shared_epoch) ||
+        !avz_native_fast_try_dc_zva(path, start, bytes)) return 0;
+    cpu->x[address] = start + bytes;
+    const uint64_t flags = add_with_carry_nzcv(
+        initial - (bytes - line), ~line, 1, 64, &cpu->x[count]);
+    cpu->pstate = (cpu->pstate & ~UINT64_C(0xf0000000)) | flags;
+    if (!condition_holds(0xa, cpu->pstate)) cpu->pc += 16;
+    if (context->hot_pc_profiling_enabled) context->hot_pc_sample_clock += iterations * 2;
+    return (unsigned)(iterations * 4);
 }
 
 static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkpointed_impl(
@@ -14054,6 +14297,7 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
     }
 
     int retrain_successor = 0;
+    AVZNativeSuperblock **alternate = NULL;
     uint64_t block_step_limit = initial_block_step_limit;
     uint64_t checkpoint_steps = 0;
     uint64_t checkpoint_blocks = 0;
@@ -14096,8 +14340,9 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
         }else if(!prepared_chain){
             active_superblock = avz_native_find_superblock(
                 context,cache,&key,&superblock_front_hit,reset_epoch,
-                selected_code_epoch,selected_shared_epoch);
+                selected_code_epoch,selected_shared_epoch,alternate);
         }
+        alternate = NULL;
         if (active_superblock != NULL) {
             decode_status = AVZ_NATIVE_BLOCK_DECODE_OK;
             /* A trace hit bypasses normal successor learning. Use the same
@@ -14376,34 +14621,54 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
             avz_native_sample_trace_hot_pc(context, active_superblock,
                 first_c_block, last_c_block - first_c_block);
             chain.superblock_blocks += last_c_block - first_c_block;
-            retrain_successor = avz_native_retrain_superblock(
+            alternate = avz_native_trace_exit(
                 active_superblock, &block_result, last_c_block, c_block_limit,
-                context->cpu.pc);
+                context->cpu.pc, &retrain_successor);
         }
         else {
-            block_result = avz_native_run_threaded_decoded_block_cpu_mapped_span(
-                avz_native_decoded_block_instructions(block),
-                avz_native_decoded_block_instruction_count(block),
-                avz_native_decoded_block_pc(block),
-                requested_steps,
-                &context->cpu,
-                read_memory,
-                write_memory,
-                can_access_memory,
-                fill_memory,
-                read_system_register,
-                write_system_register,
-                execute_system_instruction,
-                exception_return,
-                synchronous_exception,
-                wait,
-                memory_context,
-                NULL,
-                avz_native_decoded_block_semantic_candidates(block),
-                NULL, NULL, 0, 0, 0, cache, selected_code_epoch, selected_shared_epoch,
-                uses_fast_memory_context, &execution_span, context->sparse_ram?avz_native_decoded_block_compact_ops(cache,block):NULL, context
-            );
-            avz_native_sample_block_hot_pc(context, block);
+            unsigned zero_steps = 0;
+            if (host_checkpoint_barrier && uses_fast_memory_context &&
+                fetch_instruction == avz_native_fast_fetch_instruction && fetch_context == memory_context &&
+                read_memory == avz_native_fast_memory_read && write_memory == avz_native_fast_memory_write &&
+                can_access_memory == avz_native_fast_memory_can_access &&
+                fill_memory == avz_native_fast_memory_fill &&
+                execute_system_instruction == avz_native_fast_execute_system_instruction) {
+                zero_steps = try_execute_cached_dc_zva_loop(
+                    &execution_span, memory_context, context, requested_steps,
+                    max_blocks - chain.blocks, checkpoint_block_interval - checkpoint_blocks,
+                    selected_code_epoch, selected_shared_epoch);
+            }
+            if (zero_steps) {
+                executed_blocks = zero_steps / 2;
+                block_result = (AVZNativeBlockResult){
+                    .status = AVZ_NATIVE_STATUS_OUTSIDE_BLOCK, .steps = zero_steps,
+                    .fast_path_steps = zero_steps, .fast_path_hits = 1
+                };
+            } else {
+                block_result = avz_native_run_threaded_decoded_block_cpu_mapped_span(
+                    avz_native_decoded_block_instructions(block),
+                    avz_native_decoded_block_instruction_count(block),
+                    avz_native_decoded_block_pc(block),
+                    requested_steps,
+                    &context->cpu,
+                    read_memory,
+                    write_memory,
+                    can_access_memory,
+                    fill_memory,
+                    read_system_register,
+                    write_system_register,
+                    execute_system_instruction,
+                    exception_return,
+                    synchronous_exception,
+                    wait,
+                    memory_context,
+                    NULL,
+                    avz_native_decoded_block_semantic_candidates(block),
+                    NULL, NULL, 0, 0, 0, cache, selected_code_epoch, selected_shared_epoch,
+                    uses_fast_memory_context, &execution_span, context->sparse_ram?avz_native_decoded_block_compact_ops(cache,block):NULL, context
+                );
+                avz_native_sample_block_hot_pc(context, block);
+            }
         }
         context->continuation=NULL;
         if(continuation.used){executed_blocks=continuation.started_blocks;block_step_limit=continuation.next_limit;chain.direct_link_hits+=continuation.hits;}
@@ -14455,6 +14720,12 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
                 ? *execution_span.serial_token : avz_native_decoded_block_serial(cache, block);
             previous_block = block_serial != 0 ? block : NULL;
             previous_serial = block_serial;
+            /* An indirect target often jumps back to an already hot trace.
+             * On a trace hit the ordinary block lookup never learns this
+             * edge. Record it so the target can compose on its next visit. */
+            retrain_successor = block_result.status == AVZ_NATIVE_STATUS_OUTSIDE_BLOCK &&
+                block_serial == execution_span.serial && block_serial != 0 &&
+                block_result.steps == avz_native_decoded_block_instruction_count(block);
         }
         if (chain_barrier || block_result.status == AVZ_NATIVE_STATUS_REVALIDATE ||
             block_result.status == AVZ_NATIVE_STATUS_MEMORY_FAULT) {
@@ -14476,6 +14747,9 @@ static AVZNativeChainResult avz_native_execution_context_run_cached_chain_checkp
             chain.steps >= max_steps ||
             host_checkpoint_barrier;
         if (must_checkpoint && !continuation.used) {
+            /* Do not carry a training edge across host changes. */
+            alternate = NULL;
+            retrain_successor = 0;
             block_step_limit = checkpoint(
                 checkpoint_context,
                 checkpoint_steps,

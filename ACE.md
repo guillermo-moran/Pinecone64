@@ -98,8 +98,10 @@ Blocks without a match skip the plan hash and cache probes. A composed
 trace can also skip planning if the only match is a final compare and
 conditional branch already covered by its compare-branch handler. An
 earlier match keeps the block eligible. These decisions expire with the
-decoded code. Skips count as negative hints and participate in miss
-timing. The separate counted-loop handler remains eligible.
+decoded code. Skips count as negative hints. In the scalar trace executor
+the engine counts these in a batch for the blocks actually entered, so
+they advance lookup counters without producing individual miss timings.
+The separate counted-loop handler remains eligible.
 
 | Structure per ACE-enabled execution context | Capacity | Purpose |
 | --- | ---: | --- |
@@ -116,7 +118,7 @@ occupied, the least recently used entry in that set is replaced.
 
 Inside a validated trace, only blocks with a possible token receive a
 hint position. When the trace repeats a loop, each copy of a block
-shares its original position. Each visit still advances the sampling
+shares its original position. Each lookup still advances the sampling
 schedule. A hint identifies a cache entry if the trace position, slot
 generation and instruction count all match.
 Reusing a slot changes its generation. A generation wrap clears the hint
@@ -240,6 +242,34 @@ ACE asks two different questions. Does fusion take less time for comparable
 work? Does the vCPU get to execute enough complete tokens to save dispatches?
 A plan can lose on either measure.
 
+### Selecting the trace executor
+
+The fast-memory interpreter has a specialized scalar loop for mapped
+traces. It avoids the per-block cost of looking up and executing ACE plans.
+Each composed trace gets its own choice of executor when ACE is enabled
+and execution starts at the trace head. Checkpoints at every backedge,
+compact execution and callback-only memory keep their existing dispatch
+rules.
+
+Traces with no token candidates always take the scalar loop. For other
+traces the first four visits use ACE to warm the plan cache. After that,
+the initial preference is scalar. The engine periodically measures the
+two executors on separate visits, alternating which runs first. Each
+visit executes the guest exactly once.
+
+Only visits with enough budget for the entire trace enter a comparison.
+Both must complete the same prefix of whole blocks and reach the same
+exit PC. A matching early branch qualifies. Faults, invalidations and
+timings outside the range of 1 ns to 1 ms discard a trial. After a pair
+or a discarded trial the engine skips 15 eligible visits before trying
+again. ACE must run at least 5% faster in four of five matched pairs to
+win the next window. The engine waits 127 eligible visits after each
+decision before reassessing. Replacing the trace resets this history.
+
+Scalar visits count the blocks entered and any negative hints. They skip
+plan lookups for candidate blocks, so only visits using the ACE executor
+can warm those plans.
+
 ### Timing comparable visits
 
 | Measurement | Current policy |
@@ -320,6 +350,7 @@ a successful host-managed save and restore.
 | Scalar and fused timings, sample counts | No | Fresh measurement windows |
 | Rejected plans, penalties and retry delays | No | Previously poor plans can be tried again |
 | Visit counts, probation and trace hints | No | Rebuilt while running |
+| Trace executor preferences and trial pairs | No | Reassessed for each composed trace |
 | Guest registers, RAM and execution position | Outside ACE | Managed separately by the host |
 
 For example, suppose the cache holds an active token 41 plan and a
@@ -398,6 +429,12 @@ into a live context does not restore or overwrite its learned-cost table.
 Use `avz_native_execution_context_ace_statistics(ctx)` to take before
 and after snapshots for each vCPU. Compare counter differences over the
 same guest workload.
+
+Use `avz_native_execution_context_ace_trace_statistics(ctx)` for the
+trace selector. The `ace_dispatches` and `scalar_dispatches` counters
+include warmup and timed visits. The `matched_pairs` counter counts
+accepted comparisons. The `ace_selections` and `scalar_selections`
+counters record the winner of each completed five-pair window.
 
 | Question | Counters or calculation |
 | --- | --- |
