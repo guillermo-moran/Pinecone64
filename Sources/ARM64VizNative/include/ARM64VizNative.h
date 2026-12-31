@@ -944,6 +944,16 @@ void avz_native_memory_fast_path_set_direct_bulk_mapping_enabled(
     AVZNativeMemoryFastPath *fast_path,
     int enabled
 );
+/* Optional host contract for the Linux DC ZVA loop. The host authorizes
+ * batching ordinary RAM zeroes with their loop arithmetic and checkpoints
+ * before and after the batch. DC ZVA must have no additional side effects or
+ * traps for the current guest. Refresh when permissions or DCZID_EL0 change.
+ * On flat memory the native system callback also emulates individual lines.
+ * Disabled by default. Pass DCZID_EL0.DZP (0x10) to disable again. */
+void avz_native_memory_fast_path_set_dc_zva(
+    AVZNativeMemoryFastPath *fast_path,
+    uint64_t dczid_el0
+);
 int avz_native_memory_fast_path_set_guest_memory(
     AVZNativeMemoryFastPath *fast_path,
     AVZGuestMemory *memory
@@ -1367,7 +1377,15 @@ typedef struct {
     uint64_t miss_block_samples, miss_block_ns;
 } AVZNativeACEStatistics;
 AVZNativeACEStatistics avz_native_execution_context_ace_statistics(const AVZNativeExecutionContext *);
-/* Software vCPUs always plan and sample guest blocks. The plain context below
+/* Whole-trace comparisons in the fast-memory executor. Dispatch counts
+ * include probes. Each selection counts one completed measurement window. */
+typedef struct {
+    uint64_t scalar_dispatches, ace_dispatches;
+    uint64_t matched_pairs, scalar_selections, ace_selections;
+} AVZNativeACETraceStatistics;
+AVZNativeACETraceStatistics avz_native_execution_context_ace_trace_statistics(
+    const AVZNativeExecutionContext *);
+/* Software vCPUs can plan and sample guest blocks. The plain context below
  * is also used by the separate sparse userspace adapter and C test oracles. */
 AVZNativeExecutionContext *avz_native_execution_context_create_full_system(void);
 /* Access snapshots on the owning thread between execution slices. */
@@ -1442,6 +1460,11 @@ void avz_native_execution_context_store_with_exclusive_generation(
     uint8_t *halted
 );
 uint64_t avz_native_execution_context_pc(
+    const AVZNativeExecutionContext *context
+);
+/* Cumulative successful trace side exits, included in superblock_hits but
+ * separate from superblock_front_hits. Read between runs on the owning CPU. */
+uint64_t avz_native_execution_context_alternate_trace_hits(
     const AVZNativeExecutionContext *context
 );
 uint64_t avz_native_execution_context_pstate(

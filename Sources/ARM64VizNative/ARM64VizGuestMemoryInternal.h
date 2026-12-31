@@ -17,6 +17,7 @@ enum {
         AVZ_FAST_INSTRUCTION_TLB_SET_COUNT * AVZ_FAST_TLB_WAY_COUNT,
     AVZ_FAST_DATA_HOT_COUNT = 1024,
     AVZ_FAST_INSTRUCTION_HOT_COUNT = 16,
+    AVZ_FAST_COUNTER_POLL_INTERVAL = 1024,
     AVZ_TLBI_JOURNAL_COUNT = 64,
     AVZ_TLBI_VA_SLOT_COUNT = 4096,
     AVZ_GUEST_MEMORY_LOCK_STRIPE_COUNT = 4096,
@@ -164,6 +165,7 @@ struct AVZNativeMemoryFastPath {
     uint8_t instruction_hot_last_hit;
     uint8_t flat_ram;
     uint8_t flat_fault_pending;
+    uint16_t dc_zva_bytes;
     uint64_t flat_fault_address;
 };
 
@@ -192,7 +194,10 @@ int avz_native_fast_revalidate_tlb_entry(
 
 int avz_native_fast_write_observed_ram(AVZNativeMemoryFastPath *fast_path,
     uint8_t *host_address, uint64_t physical_address, uint8_t width,
-    uint64_t value, int pair, uint64_t second);
+    uint64_t value, int pair, uint64_t second, uint8_t observations);
+
+int avz_native_fast_try_dc_zva(AVZNativeMemoryFastPath *fast_path,
+    uint64_t address, size_t byte_count);
 
 static inline uint8_t avz_native_stage1_uses_ttbr1(
     const AVZNativeStage1TranslationState *state,
@@ -395,8 +400,8 @@ static inline void avz_native_fast_memory_commit_unobserved_write_hot(
     };
 }
 
-/* See avz_native_fast_memory_try_read_hot(). The C fast path leaves
- * observed RAM to its ordinary write path. */
+/* See avz_native_fast_memory_try_read_hot(). Observed RAM can reuse the
+ * translation, but still requires the ordinary synchronization and commit. */
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((always_inline))
 #endif
@@ -450,14 +455,13 @@ static inline int avz_native_fast_memory_try_write_hot_impl(
             byte_count > fast_path->ram_size - ram_page_offset - page_offset) return 0;
         page = (size_t)(ram_page_offset + page_offset) >> AVZ_FAST_PAGE_SHIFT;
     }
-    int observed = 0;
+    uint8_t observations = 0;
     if (memory != NULL) {
         if (page >= memory->page_count || memory->page_observation_flags == NULL) {
             return 0;
         }
-        observed = atomic_load_explicit(
-            &memory->page_observation_flags[page], memory_order_acquire) != 0;
-        if (observed && !reject_code) return 0;
+        observations = atomic_load_explicit(
+            &memory->page_observation_flags[page], memory_order_acquire);
     }
 
     /* Stores to executable pages require dispatcher revalidation. */
@@ -467,9 +471,9 @@ static inline int avz_native_fast_memory_try_write_hot_impl(
         return 0;
 
     uint8_t *host_address = entry->host_page + page_offset;
-    if (observed) {
+    if (observations) {
         return avz_native_fast_write_observed_ram(fast_path, host_address,
-            entry->physical_page + page_offset, width, value, pair, second);
+            entry->physical_page + page_offset, width, value, pair, second, observations);
     }
     const uintptr_t host_value = (uintptr_t)host_address;
     /* Same-page pair stores validate both elements before either is written.

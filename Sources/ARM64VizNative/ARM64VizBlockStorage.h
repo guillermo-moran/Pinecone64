@@ -10,6 +10,9 @@ extern "C" {
 enum { AVZ_ACE_NONE, AVZ_ACE_CANDIDATE, AVZ_ACE_COMPARE_EXIT };
 int avz_native_classify_ace_candidate(const AVZNativeInstruction *, size_t);
 int avz_native_decoded_block_ace_candidate(const AVZNativeDecodedBlock *);
+/* One cache-barrier instruction and three adjacent, same-page words. */
+const uint32_t *avz_native_dc_zva_loop_words(
+    const AVZNativeBlockCache *, const AVZNativeDecodedBlock *);
 /* Private, one-way native adapter opt-in BEFORE the first decoded block.
  * The owner promises instruction callbacks cannot clear/recycle this cache;
  * invalidation is deferred to a checkpoint outside active decoded execution.

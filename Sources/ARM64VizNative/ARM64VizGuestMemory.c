@@ -3068,18 +3068,25 @@ static void avz_fast_store(
 
 int avz_native_fast_write_observed_ram(AVZNativeMemoryFastPath *fast_path,
     uint8_t *host_address, uint64_t physical_address, uint8_t width,
-    uint64_t value, int pair, uint64_t second) {
+    uint64_t value, int pair, uint64_t second, uint8_t observations) {
     if (!avz_fast_access_is_naturally_atomic(host_address, width)) return 0;
     AVZGuestMemory *memory = fast_path->guest_memory;
     const size_t offset = (size_t)(physical_address - fast_path->ram_base);
     const size_t byte_count = pair ? 2u * width : width;
     if ((offset & (AVZ_FAST_PAGE_SIZE - 1u)) + byte_count > AVZ_FAST_PAGE_SIZE) return 0;
-    avz_guest_memory_lock_range_internal(memory, offset, byte_count);
+    /* The hot entry covers the full transfer on one RAM page. Host and
+     * bulk observations cover the page, but an exclusive on a different
+     * granule need not serialize this store. Check both granules for STP. */
+    const int requires_lock = observations != AVZ_GUEST_PAGE_OBSERVATION_EXCLUSIVE ||
+        avz_guest_memory_range_has_exclusive_observer(memory, offset, byte_count);
+    const size_t stripe = (offset >> AVZ_FAST_PAGE_SHIFT) &
+        (AVZ_GUEST_MEMORY_LOCK_STRIPE_COUNT - 1u);
+    if (requires_lock) avz_lock_flag(&memory->page_locks[stripe]);
     avz_fast_store_value(host_address, width, value);
     if (pair) avz_fast_store_value(host_address + width, width, second);
-    const int contains_code = avz_fast_mark_dirty(fast_path, physical_address, byte_count);
-    avz_fast_invalidate_code_after_write(fast_path, physical_address, byte_count, contains_code);
-    avz_guest_memory_unlock_range_internal(memory, offset, byte_count);
+    avz_native_fast_memory_commit_write_span(fast_path, physical_address, byte_count);
+    if (requires_lock)
+        atomic_flag_clear_explicit(&memory->page_locks[stripe], memory_order_release);
     AVZ_MEMORY_STAT_INCREMENT(fast_path, write_tlb_hits);
     AVZ_MEMORY_STAT_INCREMENT(fast_path, write_hits);
     if (pair) AVZ_MEMORY_STAT_INCREMENT(fast_path, write_hits);
@@ -3980,6 +3987,15 @@ void avz_native_memory_fast_path_set_direct_bulk_mapping_enabled(
     }
 }
 
+void avz_native_memory_fast_path_set_dc_zva(
+    AVZNativeMemoryFastPath *fast_path, uint64_t dczid_el0
+) {
+    if (!fast_path) return;
+    const unsigned size = 4u << (dczid_el0 & 15u);
+    fast_path->dc_zva_bytes = (dczid_el0 & 0x10u) || size > AVZ_FAST_PAGE_SIZE
+        ? 0 : (uint16_t)size;
+}
+
 int avz_native_memory_fast_path_set_guest_memory(
     AVZNativeMemoryFastPath *fast_path,
     AVZGuestMemory *memory
@@ -4193,7 +4209,7 @@ int avz_native_memory_fast_path_advance_time(
         fast_path->counter_refresh_instructions += instruction_count;
         // MRS always reads the live counter. Timer polling is amortized over
         // a short instruction window instead of doing a host-clock read per block.
-        if (fast_path->counter_refresh_instructions >= 1024)
+        if (fast_path->counter_refresh_instructions >= AVZ_FAST_COUNTER_POLL_INTERVAL)
             avz_native_refresh_shared_counter(fast_path);
     } else {
         state->counter_ticks += instruction_count * state->timer_cycles_per_instruction;
@@ -4526,8 +4542,8 @@ int avz_native_fast_memory_write_pair(
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
 
-    /* STP to an unobserved RAM page needs only one dirty-page commit.
-     * Observed, unaligned and split pairs still take the locked path. */
+    /* Aligned STP can reuse one hot translation and dirty-page commit,
+     * including on observed RAM. Split and unaligned pairs fall through. */
     if (avz_native_fast_memory_try_write_hot_impl(
             fast_path, virtual_address, width, first_value, 0, 1, second_value))
         return 1;
@@ -5030,6 +5046,47 @@ int avz_native_fast_memory_can_access(
         : 0;
 }
 
+/* Speculative batching cannot translate, fault or call a device before the
+ * scalar DC ZVA callback. Require a warm, complete write mapping on a single
+ * ordinary page. Cold and observed pages keep their usual scalar behavior. */
+int avz_native_fast_try_dc_zva(
+    AVZNativeMemoryFastPath *path, uint64_t address, size_t byte_count
+) {
+    AVZGuestMemory *memory = path->guest_memory;
+    if (!memory || path->ram != memory->bytes || !path->dc_zva_bytes || !byte_count ||
+        ((address | byte_count) & (path->dc_zva_bytes - 1u)) ||
+        path->translation_fault_pending || path->flat_fault_pending ||
+        atomic_load_explicit(&memory->translation_epoch, memory_order_relaxed) !=
+            path->observed_shared_translation_epoch) return 0;
+
+    const uint64_t virtual_page = address >> AVZ_FAST_PAGE_SHIFT;
+    const uint64_t tag = avz_fast_translation_context_tag(path, address);
+    const size_t offset = address & (AVZ_FAST_PAGE_SIZE - 1u);
+    const size_t slot = (virtual_page ^ (tag >> AVZ_FAST_PAGE_SHIFT)) &
+        (AVZ_FAST_DATA_HOT_COUNT - 1u);
+    const AVZNativeFastTLBEntry *entry = &path->write_hot[slot];
+    if (!entry->valid || entry->generation != path->hot_translation_generation ||
+        entry->virtual_page != virtual_page || entry->context_tag != tag ||
+        !entry->host_page || byte_count > AVZ_FAST_PAGE_SIZE - offset ||
+        entry->contiguous_span < offset + byte_count) return 0;
+
+    const size_t page = entry->ram_page_index;
+    if (page == UINT32_MAX || page >= memory->page_count ||
+        atomic_load_explicit(&memory->page_observation_flags[page], memory_order_acquire) ||
+        (atomic_load_explicit(&memory->code_page_bits[page >> 3], memory_order_relaxed) &
+            (1u << (page & 7u)))) return 0;
+
+    /* Match the atomic chunk width of an individual line fill. Keep the
+     * local exclusive monitor intact, just as the scalar callback does. */
+    const uint8_t width = path->dc_zva_bytes == 4 ? 4 : 8;
+    for (size_t i = 0; i < byte_count; i += width)
+        avz_fast_store_value(entry->host_page + offset + i, width, 0);
+    avz_native_fast_memory_commit_write_span(path, entry->physical_page + offset, byte_count);
+    AVZ_MEMORY_STAT_INCREMENT(path, write_tlb_hits);
+    AVZ_MEMORY_STAT_INCREMENT(path, fill_hits);
+    return 1;
+}
+
 int avz_native_fast_memory_fill(
     void *context,
     uint64_t virtual_address,
@@ -5377,6 +5434,15 @@ int avz_native_fast_execute_system_instruction(
 ) {
     AVZNativeMemoryFastPath *fast_path = context;
 
+    /* An explicitly configured flat adapter has no host system callback.
+     * Give short budgets and cold TLBs the same DC ZVA semantics. */
+    if (fast_path && fast_path->flat_ram && fast_path->dc_zva_bytes &&
+        (instruction & UINT32_C(0xffffffe0)) == UINT32_C(0xd50b7420)) {
+        const uint64_t size = fast_path->dc_zva_bytes;
+        const uint64_t start = operand & ~(size - 1u);
+        return avz_flat_check_access(fast_path, start, size, 1) &&
+            avz_native_fast_memory_fill(fast_path, start, size, 0, 8);
+    }
     if (fast_path != NULL &&
         avz_is_coherent_cache_maintenance(instruction)) {
         return 1;

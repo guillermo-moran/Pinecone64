@@ -476,6 +476,25 @@ static const uint8_t *avz_direct_physical_pointer(
     return cache->ram + offset;
 }
 
+/* Keep the normal system-instruction block boundary. A validated mapping can
+ * cover the arithmetic tail too, provided all four words live on that page.
+ * Read it anew on every attempt: writes to the tail can leave the cached
+ * one-word DC ZVA entry resident. Never probe the following virtual page. */
+const uint32_t *avz_native_dc_zva_loop_words(
+    const AVZNativeBlockCache *cache, const AVZNativeDecodedBlock *block
+) {
+    if (!block || block->instruction_count != 1 ||
+        (block->instructions[0].raw & UINT32_C(0xffffffe0)) != UINT32_C(0xd50b7420))
+        return NULL;
+    const uint64_t offset = block->key.pc & (AVZ_FAST_PAGE_SIZE - 1u);
+    const uint64_t address = block->physical_addresses[0];
+    if ((offset & 3u) || offset > AVZ_FAST_PAGE_SIZE - 4 * sizeof(uint32_t) ||
+        (address & (AVZ_FAST_PAGE_SIZE - 1u)) != offset) return NULL;
+    const uint8_t *words = avz_direct_physical_pointer(cache, address, 4 * sizeof(uint32_t));
+    if (!words || ((uintptr_t)words & 3u)) return NULL;
+    return (const uint32_t *)words;
+}
+
 static int avz_block_code_pages_are_current(
     const AVZNativeDecodedBlock *block
 ) {
